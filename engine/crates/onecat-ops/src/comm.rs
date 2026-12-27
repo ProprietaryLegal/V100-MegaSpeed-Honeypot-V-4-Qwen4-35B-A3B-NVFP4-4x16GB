@@ -195,6 +195,30 @@ pub fn all_reduce(
     Ok(())
 }
 
+/// Sums `count` FP16 values of all ranks into this rank's slice of `recv_buf` (`slice_count`
+/// elements from `rank * slice_count` on); the rest of `recv_buf` is undefined.
+#[inline]
+pub fn reduce_scatter_fp16(
+    comm: &Comm,
+    send_buf: DevicePtr,
+    recv_buf: DeviceMutPtr,
+    slice_count: usize,
+    count: usize,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_comm_reduce_scatter_fp16(
+            comm.raw(),
+            send_buf.as_ptr(),
+            recv_buf.as_mut_ptr(),
+            slice_count,
+            count,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
 #[inline]
 pub fn broadcast(
     comm: &Comm,

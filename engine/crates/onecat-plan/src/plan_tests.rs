@@ -455,6 +455,45 @@ fn strict_plan_enforces_sm70_clock_ecc_nvlink_and_config_guardrails() {
     assert!(SM70ExecutionPlan::resolve(&cfg, &tiny_vram, &model).is_err());
 }
 
+/// Qwen4-35B-A3B-NVFP4 as published: every layer is an expert layer and `text_config` names no
+/// `intermediate_size` (only `vision_config` has one, 4,304).
+fn qwen4_35b_a3b_root() -> serde_json::Value {
+    json!({
+        "architectures": ["Qwen4MoeForConditionalGeneration"],
+        "model_type": "qwen4_moe",
+        "text_config": {
+            "model_type": "qwen4_moe_text", "vocab_size": 248320, "hidden_size": 2048,
+            "num_hidden_layers": 40, "num_attention_heads": 16, "num_key_value_heads": 2,
+            "head_dim": 256, "num_experts": 256, "num_experts_per_tok": 8,
+            "moe_intermediate_size": 512, "shared_expert_intermediate_size": 512
+        },
+        "vision_config": {"hidden_size": 1152, "intermediate_size": 4304}
+    })
+}
+
+#[test]
+fn expert_model_without_intermediate_size_takes_its_expert_widths() {
+    let mut root = qwen4_35b_a3b_root();
+    let width = |r: &serde_json::Value| ModelConfig::from_json_value(r).unwrap().intermediate_size;
+    assert_eq!(width(&root), 512);
+    // The wider of routed and shared experts counts.
+    root["text_config"]["shared_expert_intermediate_size"] = json!(1024);
+    assert_eq!(width(&root), 1024);
+    // A width the config names is kept, experts or not.
+    root["text_config"]["intermediate_size"] = json!(17408);
+    assert_eq!(width(&root), 17408);
+    root["text_config"]["intermediate_size"] = json!(4096);
+    assert_eq!(width(&root), 4096);
+    // Models without experts keep what they had, named or not.
+    let mut dense = json!({
+        "architectures": ["Qwen3_5ForCausalLM"], "model_type": "qwen3_5_text",
+        "hidden_size": 5120, "num_hidden_layers": 64
+    });
+    assert_eq!(width(&dense), 17408);
+    dense["intermediate_size"] = json!(18944);
+    assert_eq!(width(&dense), 18944);
+}
+
 #[test]
 fn detects_wna16_and_gguf_quant_schemes_and_scales_vram_budgets() {
     let make_dense = |qc: serde_json::Value| -> ModelConfig {

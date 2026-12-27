@@ -182,6 +182,22 @@ pub(super) fn resolve_mtp_graph_bucket(
     max_k: usize,
     stream: OnecatStream,
 ) -> Result<Option<usize>> {
+    if k == 15 && ctx.plan.q4_sampling.copy_wide {
+        ensure!(
+            max_k == 7
+                && bucket == Some(1)
+                && !st.runner.tiered_kv_overflow_active()
+                && st.captured_mtp_tiers.contains(&(1, k))
+                && st
+                    .graph_cache
+                    .has(spec_graph_key(MTP_VERIFY_GRAPH_BASE, 1, k, max_k))
+                && st
+                    .graph_cache
+                    .has(spec_graph_key(MTP_SYNC_GRAPH_BASE, 1, k, max_k)),
+            "missing single-chat wide copy graphs"
+        );
+        return Ok(Some(1));
+    }
     let k_graph_eligible = (1..=max_k).contains(&k)
         && bucket.map_or_else(
             || st.spec_capture_widths.contains(&k),
@@ -393,6 +409,49 @@ pub(super) fn drain_before_lane(
     Ok(super::WorkerResult::Synced)
 }
 
+pub(super) fn dispatch_step(
+    ctx: &RankCtx,
+    st: &mut ActiveRankState,
+    step: &StepDispatch,
+    vocab_size: i32,
+    stream: OnecatStream,
+) -> Result<super::WorkerResult> {
+    let Some(ticket) = &step.read else {
+        return super::execute_rank_step(ctx, st, step, vocab_size, stream);
+    };
+    let arrival = ticket.begin(st.runner.read_clock(), stream)?;
+    let result = super::execute_rank_step(ctx, st, step, vocab_size, stream)?;
+    if matches!(result, super::WorkerResult::Aborted) {
+        if let Some(clock) = st.runner.read_clock() {
+            clock.cancel();
+        }
+        eprintln!("Q4_READ INCONCLUSIVE cancelled chunk");
+    } else {
+        ticket.finish(ctx.rank, st.runner.read_clock(), arrival)?;
+    }
+    Ok(result)
+}
+
+pub(super) fn prepare_ahead(
+    st: &mut ActiveRankState,
+    step: &StepDispatch,
+    stream: OnecatStream,
+) -> Result<()> {
+    if step.read.is_some()
+        && let Some(clock) = st.runner.read_clock()
+    {
+        clock.after_context(stream)?;
+        let start = std::time::Instant::now();
+        st.runner.prepare_ahead(&step.input, &step.next_tokens)?;
+        st.runner
+            .read_clock()
+            .ok_or_else(|| anyhow::anyhow!("lost read clock"))?
+            .set_ahead(start);
+        return Ok(());
+    }
+    st.runner.prepare_ahead(&step.input, &step.next_tokens)
+}
+
 pub(super) fn run_mtp_prefill_sync(
     ctx: &RankCtx,
     st: &mut ActiveRankState,
@@ -401,6 +460,11 @@ pub(super) fn run_mtp_prefill_sync(
     save_after_mtp: bool,
     stream: OnecatStream,
 ) -> Result<()> {
+    if step.read.is_some()
+        && let Some(clock) = st.runner.read_clock()
+    {
+        clock.before_context(stream)?;
+    }
     if !step.ngram_prefix_seeds.is_empty()
         && st
             .runner

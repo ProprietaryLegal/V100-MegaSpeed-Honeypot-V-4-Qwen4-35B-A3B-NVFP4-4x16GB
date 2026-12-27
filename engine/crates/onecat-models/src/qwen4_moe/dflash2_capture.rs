@@ -2,7 +2,7 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — DFlash2 CUDA Graph capture setup for Draft & Split-Verify buckets (safe Rust).
 
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
 use onecat_ops::mem as ops_mem;
 use onecat_ops::spec as ops_spec;
 use onecat_ops::{Comm, DeviceMutPtr, DevicePtr, OnecatStream, Session};
@@ -12,6 +12,30 @@ use crate::spec_graph_key;
 use super::Qwen4MoeRank;
 
 impl Qwen4MoeRank {
+    #[inline]
+    pub(super) fn capture_width(&self, k: usize, max_k: usize) -> usize {
+        if k == 15 && self.shared.gdn_pool.wide_history() {
+            15
+        } else if max_k == 0 {
+            0
+        } else {
+            k.clamp(1, max_k)
+        }
+    }
+
+    pub(super) fn check_wide_graphs(&self, ready: bool, short: bool, sub_key: usize) -> Result<()> {
+        ensure!(
+            ready
+                && (!short
+                    || self
+                        .dflash2_ref()?
+                        .short_verify_l1_39_graphs
+                        .has_bucket(sub_key)),
+            "missing wide split verify, greedy head or sync graph"
+        );
+        Ok(())
+    }
+
     /// Runs single-pass lossless INT4/INT8-QPN certify (`<= 64` rows) or exact single-pass FP16
     /// cuBLAS + 1-hop `p2p_ll_top1x` (`65..=512` rows) greedy argmax inside captured CUDA Graphs
     /// with zero 2x64 LM-head double-read and zero inter-graph host gap.
@@ -76,6 +100,9 @@ impl Qwen4MoeRank {
             }
         }
         df.h_df_meta_slab[4 * s + bucket_size] = total as i32;
+        if df.sampling.coupled {
+            df.h_df_meta_slab[3 * s + bucket_size..4 * s].fill(0);
+        }
         if let Some(r) = &mut df.ring {
             r.draft(
                 None,
@@ -133,7 +160,7 @@ impl Qwen4MoeRank {
         let Some(ref mut df) = self.dflash2 else {
             bail!("DFlash2 not enabled");
         };
-        let k1 = active_k.clamp(1, df.shared.steps) + 1;
+        let k1 = active_k + 1;
         let total = bucket_size * k1;
         let block_size = self.shared.kv_arena.block_size;
         let dummy_slot = dummy_kv * block_size;
@@ -199,7 +226,7 @@ impl Qwen4MoeRank {
         let sub_bit = self.active_sub_key_bit();
         let (k_eff, k1, sub_key, out_slots_ptr, need_split_capture, need_short_capture) = {
             let df = self.dflash2_ref()?;
-            let k_eff = active_k.clamp(1, df.shared.steps);
+            let k_eff = active_k;
             let sub_key =
                 (spec_graph_key(0, bucket_size, k_eff, df.shared.steps) as usize) | sub_bit;
             let in_batch_cap = bucket_size > 0 && bucket_size <= df.shared.max_batch;
@@ -245,6 +272,10 @@ impl Qwen4MoeRank {
         //   - `short/long_verify_l1_39_logit_graphs`: PLE + L1..39 + captured FP16 logits LM head (T>0)
         // Capturing LM head directly inside verify_l1_39_graphs eliminates the inter-graph host gap!
         let capture_greedy_lm = self.lm_head.can_capture_argmax(comm);
+        let timed = self.round_clock.is_some()
+            && bucket_size == 1
+            && k_eff == self.max_spec_steps()
+            && sub_bit == 0;
         if need_split_capture {
             let num_layers = self.shared.layers.len();
             let verify_out_ptr = DeviceMutPtr::from_buf(&self.dflash2_ref()?.d_verify_out_ids);
@@ -304,9 +335,12 @@ impl Qwen4MoeRank {
                 true,
                 stream,
             )?;
-            self.dflash2_ref()?
-                .verify_l0_graphs
-                .end_capture_bucket(sub_key, stream)?;
+            self.dflash2_ref()?.verify_l0_graphs.end_profiled_bucket(
+                sub_key,
+                stream,
+                timed,
+                self.shared.tp_size == 1,
+            )?;
             self.dflash2_mut()?
                 .verify_l0_graphs
                 .record_captured_bucket(sub_key);
@@ -343,46 +377,48 @@ impl Qwen4MoeRank {
                 }
                 self.dflash2_ref()?
                     .short_verify_l1_39_graphs
-                    .end_capture_bucket(sub_key, stream)?;
+                    .end_profiled_bucket(sub_key, stream, timed, self.shared.tp_size == 1)?;
                 self.dflash2_mut()?
                     .short_verify_l1_39_graphs
                     .record_captured_bucket(sub_key);
 
-                self.dflash2_ref()?
-                    .short_verify_l1_39_logit_graphs
-                    .begin_capture(stream)?;
-                self.forward_target_layers_range(
-                    sess,
-                    comm,
-                    1,
-                    num_layers,
-                    false,
-                    true,
-                    num_seqs,
-                    num_tokens,
-                    k1 as i32,
-                    self.shared.qsa_indexer_budget,
-                    max_bt,
-                    out_slots_ptr,
-                    true,
-                    stream,
-                )?;
-                self.lm_head.project_logits_only(
-                    sess,
-                    DevicePtr::from_buf(&self.scratch.d_hidden),
-                    num_tokens,
-                    ws_ptr,
-                    ws_bytes,
-                    8,
-                    0,
-                    stream,
-                )?;
-                self.dflash2_ref()?
-                    .short_verify_l1_39_logit_graphs
-                    .end_capture_bucket(sub_key, stream)?;
-                self.dflash2_mut()?
-                    .short_verify_l1_39_logit_graphs
-                    .record_captured_bucket(sub_key);
+                if k_eff != 15 {
+                    self.dflash2_ref()?
+                        .short_verify_l1_39_logit_graphs
+                        .begin_capture(stream)?;
+                    self.forward_target_layers_range(
+                        sess,
+                        comm,
+                        1,
+                        num_layers,
+                        false,
+                        true,
+                        num_seqs,
+                        num_tokens,
+                        k1 as i32,
+                        self.shared.qsa_indexer_budget,
+                        max_bt,
+                        out_slots_ptr,
+                        true,
+                        stream,
+                    )?;
+                    self.lm_head.project_logits_only(
+                        sess,
+                        DevicePtr::from_buf(&self.scratch.d_hidden),
+                        num_tokens,
+                        ws_ptr,
+                        ws_bytes,
+                        8,
+                        0,
+                        stream,
+                    )?;
+                    self.dflash2_ref()?
+                        .short_verify_l1_39_logit_graphs
+                        .end_capture_bucket(sub_key, stream)?;
+                    self.dflash2_mut()?
+                        .short_verify_l1_39_logit_graphs
+                        .record_captured_bucket(sub_key);
+                }
             }
 
             // 3. Long-context Layer 1..39 graphs (sparse QSA enabled): greedy + T>0 logits
@@ -416,46 +452,48 @@ impl Qwen4MoeRank {
             }
             self.dflash2_ref()?
                 .long_verify_l1_39_graphs
-                .end_capture_bucket(sub_key, stream)?;
+                .end_profiled_bucket(sub_key, stream, timed, self.shared.tp_size == 1)?;
             self.dflash2_mut()?
                 .long_verify_l1_39_graphs
                 .record_captured_bucket(sub_key);
 
-            self.dflash2_ref()?
-                .long_verify_l1_39_logit_graphs
-                .begin_capture(stream)?;
-            self.forward_target_layers_range(
-                sess,
-                comm,
-                1,
-                num_layers,
-                false,
-                true,
-                num_seqs,
-                num_tokens,
-                k1 as i32,
-                self.shared.graph_max_kv_len,
-                max_bt,
-                out_slots_ptr,
-                true,
-                stream,
-            )?;
-            self.lm_head.project_logits_only(
-                sess,
-                DevicePtr::from_buf(&self.scratch.d_hidden),
-                num_tokens,
-                ws_ptr,
-                ws_bytes,
-                8,
-                0,
-                stream,
-            )?;
-            self.dflash2_ref()?
-                .long_verify_l1_39_logit_graphs
-                .end_capture_bucket(sub_key, stream)?;
-            self.dflash2_mut()?
-                .long_verify_l1_39_logit_graphs
-                .record_captured_bucket(sub_key);
+            if k_eff != 15 {
+                self.dflash2_ref()?
+                    .long_verify_l1_39_logit_graphs
+                    .begin_capture(stream)?;
+                self.forward_target_layers_range(
+                    sess,
+                    comm,
+                    1,
+                    num_layers,
+                    false,
+                    true,
+                    num_seqs,
+                    num_tokens,
+                    k1 as i32,
+                    self.shared.graph_max_kv_len,
+                    max_bt,
+                    out_slots_ptr,
+                    true,
+                    stream,
+                )?;
+                self.lm_head.project_logits_only(
+                    sess,
+                    DevicePtr::from_buf(&self.scratch.d_hidden),
+                    num_tokens,
+                    ws_ptr,
+                    ws_bytes,
+                    8,
+                    0,
+                    stream,
+                )?;
+                self.dflash2_ref()?
+                    .long_verify_l1_39_logit_graphs
+                    .end_capture_bucket(sub_key, stream)?;
+                self.dflash2_mut()?
+                    .long_verify_l1_39_logit_graphs
+                    .record_captured_bucket(sub_key);
+            }
         } else if need_short_capture {
             let verify_out_ptr = DeviceMutPtr::from_buf(&self.dflash2_ref()?.d_verify_out_ids);
             if capture_greedy_lm {

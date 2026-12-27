@@ -8,19 +8,24 @@ use std::sync::Arc;
 use anyhow::Result;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{
-    Comm, DeviceMutPtr, DevicePtr, Event, GraphCache, HostMutPtr, HostPtr, OnecatStream, Session,
+    Comm, DeviceMutPtr, Event, GraphCache, HostMutPtr, HostPtr, OnecatStream, Session,
 };
 use onecat_plan::AccelerationProfile;
 
 use crate::blocks::PoolingStrategy;
 use crate::{
-    GraphCaptureDims, ModelRunner, MtpRoundInput, MtpSyncInput, PrefillLaneRunner, StepInput,
+    GraphCaptureDims, ModelRunner, MtpRoundInput, MtpSyncInput, PrefillLaneRunner, ScoreProbe,
+    ScoreProbeRequest, StepInput,
 };
 
 use super::Qwen4MoeRank;
 use super::prefill_lane::Qwen4PrefillLaneRunner;
 
 impl ModelRunner for Qwen4MoeRank {
+    fn read_clock(&self) -> Option<&crate::blocks::read_clock::Recorder> {
+        self.read_clock.as_deref()
+    }
+
     fn prepare_step(
         &mut self,
         sess: &Session,
@@ -108,6 +113,7 @@ impl ModelRunner for Qwen4MoeRank {
                 stream,
                 sess.copy_stream(),
                 true,
+                crate::blocks::read_clock::Trace::active(self.read_clock.as_deref()),
             )?;
         }
         Ok(())
@@ -309,62 +315,7 @@ impl ModelRunner for Qwen4MoeRank {
         cancel: Option<crate::StepCancelContext<'_>>,
         stream: OnecatStream,
     ) -> Result<crate::ForwardOutcome> {
-        let GraphCaptureDims {
-            num_seqs,
-            num_tokens,
-            max_q_len,
-            max_kv_len,
-            max_blocks_per_seq,
-        } = dims;
-        let ptrs = self.resolve_target_step_ptrs(false, DevicePtr::null())?;
-        let p2p_ll = self.lm_head.ensure_p2p_ll_ready(comm, true)?;
-        let sp_hc_graph_safe = self.dflash2.is_some() || self.mtp.is_some();
-        let split = self.split.take();
-        let mut view = self.exec_view(sp_hc_graph_safe);
-        view.split = split;
-        let completed = view.forward_target_layers_range_with_ptrs(
-            sess,
-            comm,
-            p2p_ll,
-            &ptrs,
-            0,
-            self.shared.layers.len(),
-            true,
-            true,
-            num_seqs,
-            num_tokens,
-            max_q_len,
-            max_kv_len,
-            max_blocks_per_seq,
-            cancel,
-            stream,
-        )?;
-        self.vision.clear_pending();
-        if !completed {
-            return Ok(crate::ForwardOutcome::Aborted);
-        }
-
-        if self.lm_head.is_sharded() || self.shared.rank == 0 {
-            let (lm_input, lm_rows) = self.lm_head.select_lm_input(
-                &self.scratch.d_hidden,
-                num_seqs,
-                num_tokens,
-                logit_token_indices,
-                false,
-                stream,
-            )?;
-            self.lm_head.project_and_local_argmax(
-                sess,
-                lm_input,
-                lm_rows,
-                DeviceMutPtr::from_buf(&self.scratch.d_workspace),
-                self.scratch.d_workspace.len(),
-                8,
-                0,
-                stream,
-            )?;
-        }
-        Ok(crate::ForwardOutcome::Completed(self.lm_head.logits_ptr()))
+        self.forward_eager(sess, comm, dims, logit_token_indices, cancel, None, stream)
     }
 
     fn logits_ptr(&self) -> *const c_void {
@@ -465,6 +416,10 @@ impl ModelRunner for Qwen4MoeRank {
         self.dflash2.is_some() || self.mtp.is_some()
     }
 
+    fn score_probes(&mut self, req: ScoreProbeRequest<'_>) -> Result<Vec<ScoreProbe>> {
+        self.record_probes(req)
+    }
+
     fn mtp_steps(&self) -> usize {
         self.max_spec_steps()
     }
@@ -486,8 +441,7 @@ impl ModelRunner for Qwen4MoeRank {
     }
 
     fn set_mtp_capture_width(&mut self, k: usize) {
-        let max_k = self.mtp_steps().max(1);
-        self.capture_spec_k = k.clamp(1, max_k);
+        self.capture_spec_k = self.capture_width(k, self.mtp_steps().max(1));
     }
 
     fn prepare_mtp_draft_capture(

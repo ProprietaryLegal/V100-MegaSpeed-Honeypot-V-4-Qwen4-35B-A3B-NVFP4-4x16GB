@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Unit tests for `CapturedGraphTracker` and `MainStreamDirty` in `lane_boot.rs`.
+// Unit tests for `CapturedGraphTracker` and `MainStreamDirty` in `lane_boot.rs`. Changed by PLI Labs in 2026.
 
 use super::*;
 use onecat_models::{MtpRoundInput, StepInput};
@@ -53,6 +53,7 @@ fn dummy_step(num_seqs: i32, is_pure_decode: bool) -> ScheduledWork {
 fn dummy_mtp(num_seqs: i32, mtp_steps: i32) -> ScheduledWork {
     ScheduledWork::MtpRound(crate::scheduler::ScheduledMtpRound {
         round: MtpRoundInput {
+            clock: None,
             num_seqs,
             mtp_steps,
             last_accepted_tokens: vec![1; num_seqs as usize],
@@ -67,6 +68,7 @@ fn dummy_mtp(num_seqs: i32, mtp_steps: i32) -> ScheduledWork {
             materialize_logits: false,
             rope_pos_deltas: Vec::new(),
             draft_sampling: Vec::new(),
+            copy_drafts: Vec::new(),
         },
         seq_ids: vec![1; num_seqs as usize],
         sampling: Vec::new(),

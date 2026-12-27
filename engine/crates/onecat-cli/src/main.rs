@@ -10,6 +10,8 @@ mod cli_args;
 mod doctor;
 mod engram_cmd;
 mod image;
+mod pp4_forward;
+mod pp4_serve;
 mod preflight;
 mod verify_ci;
 mod verify_prefix;
@@ -55,12 +57,13 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     if matches!(
         &cli.command,
-        Commands::Serve { pp: 1, .. } | Commands::Bench { pp: 1, .. }
+        Commands::Serve { pp: 1, .. } | Commands::Bench { pp: 1, .. } | Commands::Pp4Forward(_)
     ) {
         onecat_ops::ensure_eager_cuda_module_loading();
     }
     onecat_ops::verify_abi_version()?;
     match cli.command {
+        Commands::Pp4Forward(args) => pp4_forward::run(args),
         Commands::Image(args) => image::run(args),
         Commands::Video(args) => video::run(args),
         Commands::Doctor { min_sm_clock, json } => run_doctor(min_sm_clock, json),
@@ -83,6 +86,7 @@ async fn main() -> Result<()> {
             mmproj,
             qpn2,
             no_dedup_replicated,
+            shard_embed,
             refresh_tokenizer,
         } => run_pack(PackCliArgs {
             model,
@@ -97,6 +101,7 @@ async fn main() -> Result<()> {
             mmproj,
             qpn2,
             dedup_replicated: !no_dedup_replicated,
+            shard_embed,
             refresh_tokenizer,
         }),
         Commands::RebalancePp {
@@ -188,6 +193,7 @@ async fn main() -> Result<()> {
             dspark_dir,
             embed_from,
             mmproj,
+            shard_embed,
             tp,
             pp,
             devices,
@@ -213,6 +219,7 @@ async fn main() -> Result<()> {
                 embed_from,
                 mmproj,
                 prepack_qpn2: true,
+                shard_embed,
             };
             let pre = preflight_model_and_overlays(&PreflightInput {
                 model: &model,
@@ -256,6 +263,7 @@ async fn main() -> Result<()> {
             dspark_dir,
             embed_from,
             mmproj,
+            shard_embed,
             model,
             tp,
             pp,
@@ -301,8 +309,9 @@ async fn main() -> Result<()> {
                 embed_from,
                 mmproj,
                 prepack_qpn2: !no_repack_qpn2,
+                shard_embed,
             };
-            let pre = preflight_model_and_overlays(&PreflightInput {
+            let pre = preflight::preflight_bench(&PreflightInput {
                 model: &model,
                 pack_dir: pack_dir.as_deref(),
                 tp,
@@ -406,6 +415,7 @@ async fn main() -> Result<()> {
             dspark_dir,
             embed_from,
             mmproj,
+            shard_embed,
             model,
             served_name,
             tp,
@@ -453,7 +463,6 @@ async fn main() -> Result<()> {
                 .iter()
                 .map(|spec| parse_lora_spec(spec))
                 .collect::<Result<Vec<_>>>()?;
-            let parsed_kv_codec = KvCodecKind::parse_str(&kv_codec)?;
             let resolved_tp = resolve_auto_tp(tp, &devices, &model, pack_dir.as_deref());
             let overlays = PackOverlayArgs {
                 dflash2_dir,
@@ -461,6 +470,7 @@ async fn main() -> Result<()> {
                 embed_from,
                 mmproj,
                 prepack_qpn2: !no_repack_qpn2,
+                shard_embed,
             };
             let pre = preflight_model_and_overlays(&PreflightInput {
                 model: &model,
@@ -471,8 +481,44 @@ async fn main() -> Result<()> {
                 strict_stage: true,
                 overlays: &overlays,
             })?;
+            let local = pp == 4 && pre.model_cfg.family == onecat_plan::ModelFamily::Qwen4Moe;
+            let parsed_kv_codec = pp4_serve::serve_codec(kv_codec.as_deref(), local)?;
             let resolved_max_concurrency = resolve_explicit_or_auto_concurrency(max_concurrency)?;
             let defaults = EngineConfig::default();
+            if local {
+                anyhow::ensure!(
+                    !pre.existing_pack_dir.as_os_str().is_empty(),
+                    "local Qwen4 PP4 needs an existing four-stage pack as --model"
+                );
+                if let Some(dir) = &pack_dir {
+                    anyhow::ensure!(
+                        model.canonicalize()? == dir.canonicalize()?,
+                        "local Qwen4 PP4 reads its model and tokenizer from the pack. Use the pack directory as --model"
+                    );
+                }
+                anyhow::ensure!(
+                    startup_loras.is_empty()
+                        && overlays.mmproj.is_none()
+                        && !shard_embed
+                        && overlays.dflash2_dir.is_none()
+                        && overlays.dspark_dir.is_none()
+                        && overlays.embed_from.is_none()
+                        && cache_dir.is_none(),
+                    "PP4 needs the packed drafter and word table. LoRA, overlays, pictures and auto-packing are unavailable"
+                );
+                anyhow::ensure!(
+                    default_max_tokens != Some(0),
+                    "PP4 needs positive --default-max-tokens"
+                );
+                anyhow::ensure!(
+                    api_key.as_deref().is_none_or(|key| !key.trim().is_empty()),
+                    "PP4 requires a nonempty --api-key when supplied"
+                );
+                anyhow::ensure!(
+                    max_body_mb > 0 && max_queue_depth > 0 && request_timeout_s > 0,
+                    "PP4 needs positive --max-body-mb, --max-queue-depth and --request-timeout-s"
+                );
+            }
             if pre.existing_pack_dir.as_os_str().is_empty() && (pp <= 1 || pp_stage == 0) {
                 let pre_cfg = EngineConfig {
                     tp_size: resolved_tp,
@@ -495,7 +541,13 @@ async fn main() -> Result<()> {
                 let hw = probe_all_devices()?;
                 resolve_preflight_plan_with_scheduler(&pre, pre_cfg, mtp_steps, &hw, sched_policy)?;
             }
-            let (effective_model_dir, resolved_pack, effective_served_name) =
+            let (effective_model_dir, resolved_pack, effective_served_name) = if local {
+                (
+                    pre.existing_pack_dir.clone(),
+                    pre.existing_pack_dir,
+                    served_name,
+                )
+            } else {
                 resolve_model_and_pack(
                     &model,
                     pack_dir.as_deref(),
@@ -505,9 +557,15 @@ async fn main() -> Result<()> {
                     pp,
                     pp_stage,
                     overlays,
-                )?;
+                )?
+            };
             let cfg = EngineConfig {
-                mtp_steps: resolve_mtp_steps(mtp_steps, &resolved_pack, defaults.mtp_steps)?,
+                // In the local pack only the last stage owns the drafter.
+                mtp_steps: if local {
+                    mtp_steps.unwrap_or(7)
+                } else {
+                    resolve_mtp_steps(mtp_steps, &resolved_pack, defaults.mtp_steps)?
+                },
                 model_path: effective_model_dir,
                 pack_dir: resolved_pack,
                 served_name: effective_served_name,
@@ -532,7 +590,7 @@ async fn main() -> Result<()> {
                 spec_dynamic: !no_spec_dynamic,
                 ..defaults
             };
-            if cfg.pp_size > 1 && cfg.pp_stage > 0 {
+            if !local && cfg.pp_size > 1 && cfg.pp_stage > 0 {
                 return onecat_engine::pp_worker::run_pp_worker_with_scheduler_config(
                     cfg,
                     sched_policy,
@@ -553,6 +611,30 @@ async fn main() -> Result<()> {
                 allowed_local_media_path,
                 allow_private_media_urls,
             );
+            let ops_cfg = onecat_serve::ServeOpsConfig {
+                api_key: api_key.filter(|s| !s.trim().is_empty()),
+                max_body_bytes: max_body_mb.max(1).saturating_mul(1024 * 1024),
+                max_queue_depth: max_queue_depth.max(1),
+                request_timeout_secs: request_timeout_s.max(1),
+                otel_endpoint: resolved_otel_endpoint,
+                default_max_tokens: default_max_tokens.filter(|&n| n > 0),
+                default_greedy,
+                force_include_usage,
+                default_chat_template_kwargs,
+                cors_allow_origin: cors_origin,
+                media_policy,
+                pd_prefill_peers: pd_prefill,
+                pd_min_prompt_tokens: pd_min_prompt,
+                ..onecat_serve::ServeOpsConfig::default()
+            };
+            if local {
+                let local_cfg = EngineConfig {
+                    max_context: max_context.unwrap_or(262144),
+                    max_concurrency: max_concurrency.unwrap_or(1),
+                    ..cfg
+                };
+                return pp4_serve::run(local_cfg, ops_cfg, sched_policy).await;
+            }
             let engine = Arc::new(OnecatEngine::start_with_scheduler_config(
                 cfg,
                 sched_policy,
@@ -576,22 +658,6 @@ async fn main() -> Result<()> {
                     observed_mhz
                 );
             }
-            let ops_cfg = onecat_serve::ServeOpsConfig {
-                api_key: api_key.filter(|s| !s.trim().is_empty()),
-                max_body_bytes: max_body_mb.max(1).saturating_mul(1024 * 1024),
-                max_queue_depth: max_queue_depth.max(1),
-                request_timeout_secs: request_timeout_s.max(1),
-                otel_endpoint: resolved_otel_endpoint,
-                default_max_tokens: default_max_tokens.filter(|&n| n > 0),
-                default_greedy,
-                force_include_usage,
-                default_chat_template_kwargs,
-                cors_allow_origin: cors_origin,
-                media_policy,
-                pd_prefill_peers: pd_prefill,
-                pd_min_prompt_tokens: pd_min_prompt,
-                ..onecat_serve::ServeOpsConfig::default()
-            };
             onecat_serve::serve_with_ops(engine, &host, port, ops_cfg).await
         }
         Commands::Router {

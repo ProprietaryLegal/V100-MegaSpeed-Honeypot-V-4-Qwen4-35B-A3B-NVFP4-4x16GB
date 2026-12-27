@@ -13,6 +13,7 @@
 //       with double-buffered software prefetch AND fast `cnt <= 8` path.
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero getenv(). lmem == 0.
 
+#include "runtime/launch_checks.hpp"
 #include "skinny_moe_nvfp4_common.cuh"
 
 #include <iterator>
@@ -27,6 +28,7 @@ using onecat::sm70::nvfp4_moe_detail::kW13MinBlocksRowReuse;
 using onecat::sm70::nvfp4_moe_detail::mma_k16_nvfp4_qpn2;
 using onecat::sm70::nvfp4_moe_detail::nvfp4_load_gscale;
 using onecat::sm70::nvfp4_moe_detail::nvfp4_load_u2_safe;
+using onecat::sm70::nvfp4_moe_detail::w13_takes_small_program;
 using onecat::sm70::nvfp4_moe_detail::w13_uses_vec4_dispatch;
 using onecat::sm70::nvfp4_moe_detail::w13_z_shift;
 using onecat::sm70::nvfp4_moe_detail::nvfp4_pack_qpn2_word;
@@ -516,14 +518,24 @@ inline const W13Vec4Variant& w13_vec4_variant_for(int32_t hidden,
   return *v;
 }
 
+// The one-row-pass program of a call. The program for every shape reads K_ITERS
+// and top_k from its arguments, so its walk over the inputs stays a loop: 11.9 KB
+// where the unrolled one for H=2048 has 37.1. Same operations in the same order.
+inline W13Vec4Kernel w13_vec4_one_row_pass(const W13Vec4Variant& variant,
+                                           bool small_program) {
+  return small_program ? w13_vec4_variant_for(0, 0).one_row_pass
+                       : variant.one_row_pass;
+}
+
 inline OnecatStatus launch_nvfp4_w13_vec4_dispatch(
-    const W13Vec4Variant& variant, dim3 grid, int num_tokens,
+    const W13Vec4Variant& variant, bool small_program, dim3 grid, int num_tokens,
     const uint8_t* qc, const uint8_t* qs, const float* gs, float gs_host,
     const half* x, half* inter, const int* perm, const int* gids,
     const int* goff, int H, int I, int tk, float swiglu_limit,
     int32_t activation, cudaStream_t cs) {
   if (num_tokens <= 8) {
-    const W13Vec4Kernel kernel = variant.one_row_pass;
+    const W13Vec4Kernel kernel =
+        w13_vec4_one_row_pass(variant, small_program);
     kernel<<<grid, kW13Vec4Threads, 0, cs>>>(qc, qs, gs, gs_host, x, inter,
                                              perm, gids, goff, H, I, tk,
                                              swiglu_limit, activation, 0);
@@ -568,9 +580,9 @@ OnecatStatus w13_vec4_resident_blocks(int32_t device, bool one_row_pass,
   return ONECAT_OK;
 }
 
-OnecatStatus launch_skinny_nvfp4_w13_ex(const OnecatMoeSkinnyNvfp4W13Desc* d,
-                                        int32_t activation,
-                                        OnecatStream stream) {
+template <bool kCheckOnly>
+static OnecatStatus dispatch_w13(const OnecatMoeSkinnyNvfp4W13Desc* d,
+    int32_t activation, OnecatStream stream) {
   if (!d) {
     onecat::detail::set_last_error("nvfp4_w13: null");
     return ONECAT_ERR_INVALID_ARG;
@@ -583,11 +595,13 @@ OnecatStatus launch_skinny_nvfp4_w13_ex(const OnecatMoeSkinnyNvfp4W13Desc* d,
       !d->goff || !d->inter_slots || d->num_tokens < 0 || d->num_experts <= 0 ||
       I <= 0 || (I % 32) != 0 || (H % 16) != 0 ||
       (d->vec4_interleaved && (H % 32) != 0) ||
+      (d->small_program != 0 && d->small_program != 1) ||
       (activation != ONECAT_MOE_ACT_SWIGLU &&
        activation != ONECAT_MOE_ACT_GEGLU)) {
     onecat::detail::set_last_error("nvfp4_w13: invalid args");
     return ONECAT_ERR_INVALID_ARG;
   }
+  if constexpr (kCheckOnly) return ONECAT_OK;
   onecat::detail::ScopedDevice dg(onecat::detail::unwrap_stream_device(stream));
   if (dg.err != cudaSuccess)
     return onecat::detail::check_cuda(dg.err, "nvfp4_w13");
@@ -602,9 +616,11 @@ OnecatStatus launch_skinny_nvfp4_w13_ex(const OnecatMoeSkinnyNvfp4W13Desc* d,
 
   if (w13_uses_vec4_dispatch(d->vec4_interleaved, H, d->num_tokens)) {
     return launch_nvfp4_w13_vec4_dispatch(
-        w13_vec4_variant_for(H, tk), grid, d->num_tokens, qc, qs,
-        d->w13_gscales, d->w13_global_scale_host, x, inter, d->perm, d->gids,
-        d->goff, H, I, tk, d->swiglu_limit, activation, cs);
+        w13_vec4_variant_for(H, tk),
+        w13_takes_small_program(d->small_program, d->num_tokens), grid,
+        d->num_tokens, qc, qs, d->w13_gscales, d->w13_global_scale_host, x,
+        inter, d->perm, d->gids, d->goff, H, I, tk, d->swiglu_limit, activation,
+        cs);
   }
   if (d->vec4_interleaved) {
     skinny_moe_nvfp4_w13_generic_kernel<true><<<grid, 256, 0, cs>>>(
@@ -618,14 +634,31 @@ OnecatStatus launch_skinny_nvfp4_w13_ex(const OnecatMoeSkinnyNvfp4W13Desc* d,
   return check_kernel_launch("skinny_moe_nvfp4_w13_generic_kernel");
 }
 
+
+OnecatStatus launch_skinny_nvfp4_w13_ex(const OnecatMoeSkinnyNvfp4W13Desc* d,
+                                        int32_t activation,
+                                        OnecatStream stream) {
+  return dispatch_w13<false>(d, activation, stream);
+}
+
+OnecatStatus preflight_w13(const OnecatMoeSkinnyNvfp4W13Desc* d) {
+  return dispatch_w13<true>(d, ONECAT_MOE_ACT_SWIGLU, nullptr);
+}
+
 }  // namespace nvfp4_moe_detail
 }  // namespace sm70
 }  // namespace onecat
 
+OnecatStatus onecat::preflight::w13(const OnecatMoeSkinnyNvfp4W13Desc* d) {
+  return onecat::sm70::nvfp4_moe_detail::preflight_w13(d);
+}
+
 extern "C" {
 
-OnecatStatus onecat_moe_nvfp4_qpn_prepack(
-    const OnecatMoeNvfp4PrepackDesc* d, OnecatStream stream) {
+extern "C++" {
+template <bool kCheckOnly>
+static OnecatStatus dispatch_pack_moe(const OnecatMoeNvfp4PrepackDesc* d,
+    OnecatStream stream) {
   if (!d || !d->raw_codes || !d->raw_scales || !d->dst_qcodes ||
       !d->dst_qscales || d->num_experts <= 0 || d->n_rows <= 0 ||
       d->k_cols <= 0 || (d->n_rows % 32) != 0 || (d->k_cols % 16) != 0 ||
@@ -635,6 +668,7 @@ OnecatStatus onecat_moe_nvfp4_qpn_prepack(
     onecat::detail::set_last_error("onecat_moe_nvfp4_qpn_prepack: invalid args");
     return ONECAT_ERR_INVALID_ARG;
   }
+  if constexpr (kCheckOnly) return ONECAT_OK;
   onecat::detail::ScopedDevice dg(onecat::detail::unwrap_stream_device(stream));
   if (dg.err != cudaSuccess)
     return onecat::detail::check_cuda(dg.err, "onecat_moe_nvfp4_qpn_prepack");
@@ -669,6 +703,16 @@ OnecatStatus onecat_moe_nvfp4_qpn_prepack(
             static_cast<uint16_t*>(d->dst_qscales), d->num_experts, d->n_rows,
             d->k_cols);
   return check_kernel_launch("moe_nvfp4_prepack_vec4_w2_kernel");
+}
+
+OnecatStatus onecat::preflight::pack_moe(const OnecatMoeNvfp4PrepackDesc* d) {
+  return dispatch_pack_moe<true>(d, nullptr);
+}
+}  // extern "C++"
+
+OnecatStatus onecat_moe_nvfp4_qpn_prepack(
+    const OnecatMoeNvfp4PrepackDesc* d, OnecatStream stream) {
+  return dispatch_pack_moe<false>(d, stream);
 }
 
 OnecatStatus onecat_moe_skinny_nvfp4_w13_swiglu(

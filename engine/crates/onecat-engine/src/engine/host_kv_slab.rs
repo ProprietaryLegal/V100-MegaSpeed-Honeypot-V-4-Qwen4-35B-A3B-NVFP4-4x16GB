@@ -131,6 +131,8 @@ pub(super) struct SchedulerRebuildConfig {
     /// `min(reported, configured_mtp_steps)`. `0` disables clamping.
     pub(super) configured_mtp_steps: usize,
     pub(super) uses_ngram_drafter: bool,
+    pub(super) copy_drafts: bool,
+    pub(super) copy_wide: bool,
     pub(super) tp_size: usize,
     pub(super) dcp_size: usize,
     pub(super) eos_token_ids: Vec<i32>,
@@ -209,6 +211,8 @@ impl SchedulerRebuildConfig {
         .with_vocab_size(self.vocab_size)
         .with_model_family(self.model_family)
         .with_spec_dynamic(self.spec_dynamic)
+        .with_copy_drafts(self.copy_drafts && active_mtp_steps > 0)
+        .with_copy_wide(self.copy_wide && active_mtp_steps == 7)
         .with_ngram_prefix_seed(self.uses_ngram_drafter && active_mtp_steps > 0);
         if allow_prefix_reuse && self.has_gdn && num_gdn_prefix_slots > 0 {
             let policy = SparseCheckpointPolicy::sparse_default()

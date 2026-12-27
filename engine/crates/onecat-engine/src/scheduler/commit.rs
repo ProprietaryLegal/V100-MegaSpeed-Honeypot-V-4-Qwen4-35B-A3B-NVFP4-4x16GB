@@ -68,6 +68,15 @@ impl ContinuousScheduler {
         k: usize,
     ) -> Option<ScheduledMtpRound> {
         let num_seqs = rows.len();
+        let carried = if self.copy_wide {
+            self.carried_proposal(rows, k)
+        } else {
+            None
+        };
+        let k = carried
+            .as_ref()
+            .and_then(|v| v.first())
+            .map_or(k, |c| c.ids.len());
         let k1 = k + 1;
 
         let mut last_accepted_tokens = Vec::with_capacity(num_seqs);
@@ -239,6 +248,7 @@ impl ContinuousScheduler {
         };
         Some(ScheduledMtpRound {
             round: MtpRoundInput {
+                clock: None,
                 num_seqs: num_seqs as i32,
                 mtp_steps: k as i32,
                 last_accepted_tokens,
@@ -253,6 +263,7 @@ impl ContinuousScheduler {
                 materialize_logits: !all_pure_greedy,
                 rope_pos_deltas,
                 draft_sampling: Vec::new(),
+                copy_drafts: carried.unwrap_or_else(|| self.chat_proposals(rows, k)),
             },
             seq_ids,
             old_gdn_slots,
@@ -425,6 +436,9 @@ impl ContinuousScheduler {
         for &fid in finished_ids {
             if let Some(pos) = self.running.iter().position(|s| s.req.id == fid) {
                 let seq = self.running.remove(pos);
+                if let Some(index) = &seq.chat_copy {
+                    index.finish(fid);
+                }
                 let Some(mut seq) = self.try_hold_finished_prefill(seq) else {
                     continue;
                 };
@@ -579,6 +593,9 @@ impl ContinuousScheduler {
 
             if !scheduled.input.is_pure_decode {
                 seq.prompt_processed += meta.chunk_tokens;
+                if let Some(index) = &mut seq.chat_copy {
+                    index.extend(&seq.all_tokens[..seq.prompt_processed]);
+                }
                 stats.prefill_tokens += meta.chunk_tokens;
                 super::vision_prefix::commit_prefill_kv_prefix(
                     &mut self.kv_pool,
@@ -982,6 +999,9 @@ impl ContinuousScheduler {
                         break;
                     }
                 }
+                if let Some(index) = &mut seq.chat_copy {
+                    index.observe(j);
+                }
                 stats.mtp_accepted_tokens += emitted;
                 stats.mtp_draft_delivered += emitted.min(j);
 
@@ -1188,6 +1208,9 @@ impl ContinuousScheduler {
                             break;
                         }
                     }
+                }
+                if let Some(index) = &mut seq.chat_copy {
+                    index.observe(j);
                 }
                 stats.mtp_accepted_tokens += emitted;
                 stats.mtp_draft_delivered += emitted.min(j);

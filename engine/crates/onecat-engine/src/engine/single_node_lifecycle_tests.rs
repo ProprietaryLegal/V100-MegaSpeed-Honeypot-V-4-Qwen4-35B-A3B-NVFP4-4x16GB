@@ -41,6 +41,8 @@ fn lifecycle_sched_cfg(tp_size: usize, max_concurrency: usize) -> SchedulerRebui
         spec_dynamic: false,
         configured_mtp_steps: 0,
         uses_ngram_drafter: false,
+        copy_drafts: false,
+        copy_wide: false,
         tp_size,
         dcp_size: 1,
         eos_token_ids: vec![63],

@@ -101,6 +101,15 @@ pub fn moe_skinny_nvfp4_w2(desc: &OnecatMoeSkinnyNvfp4W2Desc, stream: OnecatStre
 }
 
 #[inline]
+pub fn moe_skinny_nvfp4_w2_solo(
+    desc: &OnecatMoeSkinnyNvfp4W2Desc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_moe_skinny_nvfp4_w2_solo(desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
 pub fn moe_nvfp4_grouped_forward(
     sess: &Session,
     desc: &OnecatMoeNvfp4GroupedDesc,

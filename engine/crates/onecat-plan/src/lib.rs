@@ -8,6 +8,7 @@ pub mod capabilities;
 mod capacity;
 pub mod config;
 mod glimmer_budget;
+mod head_copies;
 pub mod host_kv_budget;
 pub mod inkling2_layout;
 pub mod lane;
@@ -17,13 +18,20 @@ pub mod model_config;
 pub mod plan;
 mod prefix_budget;
 pub use prefix_budget::compute_dynamic_prefix_gdn_slots_plan;
+pub mod q4_links;
+#[cfg(test)]
+mod q4_links_tests;
+pub mod q4_sampling;
 pub mod qsa_index;
 mod qwen4_budget;
+pub mod qwen4_pp;
 mod qwen4_rope;
 pub mod recipe;
 pub mod scheduler_config;
 mod short_prompt_chunking;
 pub mod state_pool_budget;
+pub mod step_rope;
+pub mod switches;
 pub mod topology;
 pub mod vision_switch;
 mod vram_budget;
@@ -40,6 +48,7 @@ pub use capacity::{
     VISION_WORKSPACE_HEADROOM_BYTES, dflash2_rope_table_bytes, post_kv_aux_headroom_bytes,
 };
 pub use config::{EngineConfig, KvCodecKind};
+pub use head_copies::{int4_head_serves_selector, int8_head_bytes, qwen4_reads_int8_head};
 pub use host_kv_budget::{
     HostKvPlan, HostKvTierMode, compact_kv_page_bytes, kv_replica_group_size,
     resolve_dflash2_draft_kv_codec, resolve_mtp_draft_kv_codec,

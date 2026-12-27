@@ -40,6 +40,13 @@ int32_t onecat_comm_world_size(OnecatComm comm);
 // NVLink fast-path eligibility. Direct PCIe transport returns false.
 bool onecat_comm_has_nvlink_p2p(OnecatComm comm);
 
+// The way the cards of a communicator reach each other.
+#define ONECAT_COMM_ROUTE_NONE 0    // one card, NCCL, or the host-driven fallback
+#define ONECAT_COMM_ROUTE_NVLINK 1  // peer access with native atomics: every fast path
+#define ONECAT_COMM_ROUTE_PEER 2    // peer access without them (cards behind a PCIe switch)
+#define ONECAT_COMM_ROUTE_HOST 3    // no peer access: every byte passes through pinned host RAM
+int32_t onecat_comm_route(OnecatComm comm);
+
 // Routes the large all-reduces of a host-mapped group (no peer access) through the copy engines
 // instead of the SM kernels: pinned host staging in chunks, a small summing kernel, the same bytes.
 // The SMs stay free for another stream. It takes the calls from a minimum size on (where it was
@@ -53,6 +60,42 @@ bool onecat_comm_has_nvlink_p2p(OnecatComm comm);
 // rank's staging, the group refuses the copy path.
 // ONECAT_ERR_UNSUPPORTED on a group that is not host-mapped (peer access, NVLink, NCCL, one GPU).
 OnecatStatus onecat_comm_set_copy_path(OnecatComm comm, bool enabled);
+
+// Scatter mode, for cards without NVLink (through host RAM or card to card), FP16 only: a large
+// all-reduce becomes a reduce-scatter and an all-gather on the copy engines, and the large
+// all-gathers go there as well. A rank fetches only the slice it sums, so with four ranks a sum
+// brings half the bytes of the copy path above down each link, and a reduce-scatter alone a
+// quarter. The same bytes as the kernels. The rules of the copy path hold (streams, threads,
+// alike on all ranks, never inside a graph capture); it goes before the copy path.
+OnecatStatus onecat_comm_set_copy_scatter(OnecatComm comm, bool enabled);
+
+// Four host-mapped ranks only. Enable on all ranks before reserve_copy_path and graph
+// capture. A sum of aligned 2048-wide FP16 rows returns the same full output on each
+// rank. Graphs use the relay through 64 rows and the existing RS+AG nodes above.
+// As with the other local collectives,
+// issue from a single ordered stream timeline per rank, same shapes and order across
+// ranks. Disable only after every rank drains, never during a graph replay.
+OnecatStatus onecat_comm_set_host_sum(OnecatComm comm, bool enabled);
+// The original setter switches both routes together. The short route uses
+// the relay, the long route uses issuing threads on uncaptured calls only.
+OnecatStatus onecat_comm_set_host_sum_routes(OnecatComm comm, bool short_sums, bool long_sums);
+bool onecat_comm_host_sum_active(OnecatComm comm);
+bool onecat_comm_host_sum_long_active(OnecatComm comm);
+
+// Sums `count` FP16 values of all ranks. On return the slice of this rank, `slice_count` elements
+// from `rank * slice_count` on (the last ones may be shorter), holds what
+// onecat_comm_all_reduce would have put there; the rest of `recv_buf` is undefined. Without scatter
+// mode it is that all-reduce.
+OnecatStatus onecat_comm_reduce_scatter_fp16(OnecatComm comm, const void* send_buf, void* recv_buf,
+                                             size_t slice_count, size_t count,
+                                             OnecatStream stream);
+
+// Allocates what copy-path all-reduces of up to `bytes` issued on `stream` need on this rank
+// (world_size * bytes on the card, `bytes` of pinned host RAM; in scatter mode world_size - 1
+// slices on the card, and host RAM only without peer access), so that no later call allocates.
+// No rendezvous: each rank calls it for itself, before its first copy-path all-reduce. The group
+// must be host-mapped or in scatter mode; a stream whose buffers exist and are too small is refused.
+OnecatStatus onecat_comm_reserve_copy_path(OnecatComm comm, size_t bytes, OnecatStream stream);
 
 // High-speed NVLink P2P / NCCL AllReduce (sum) in FP16 or FP32.
 OnecatStatus onecat_comm_all_reduce(OnecatComm comm, const void* send_buf,

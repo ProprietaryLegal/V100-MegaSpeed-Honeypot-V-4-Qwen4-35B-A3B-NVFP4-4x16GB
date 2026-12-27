@@ -164,12 +164,28 @@ Inputs make_inputs() {
   return in;
 }
 
+// Rotary rows of a step taken from a table on the host: row t is the table's row
+// of pos[t] + offset. A row no kernel may read (position below 0) is NaN.
+std::vector<float> host_step_rows(const std::vector<float>& table,
+                                  const std::vector<int32_t>& pos, int offset) {
+  std::vector<float> rows(pos.size() * 64, std::nanf(""));
+  for (size_t t = 0; t < pos.size(); ++t) {
+    const int p = pos[t] + offset;
+    if (p >= 0)
+      std::copy_n(table.begin() + static_cast<size_t>(p) * 64, 64,
+                  rows.begin() + t * 64);
+  }
+  return rows;
+}
+
 struct Outputs {
   std::vector<uint8_t> idx, q, k, k_cache, v_cache, q_idx, ring;
+  std::vector<uint8_t> k_scales, v_scales;  // INT8 KV: one FP32 a token and head
 };
 
 bool run(OnecatStream st, const Inputs& in, int codec, int rank, int count,
-         size_t idx_bytes, Outputs& out, bool expect_reject = false) {
+         size_t idx_bytes, Outputs& out, bool expect_reject = false,
+         bool step_rows = false, OnecatKvCodec kv = ONECAT_KV_FP16) {
   const size_t cache_elems =
       static_cast<size_t>(in.num_blocks) * kBlock * kKvHeads * kHeadDim;
   Dev q(in.q.size() * 2), k(in.k.size() * 2), v(in.v.size() * 2);
@@ -179,6 +195,7 @@ bool run(OnecatStream st, const Inputs& in, int codec, int rank, int count,
   Dev slots(in.slots.size() * 4), smap(in.slot_map.size() * 4);
   Dev rope(in.pos.size() * 4);
   Dev kc(cache_elems * 2), vc(cache_elems * 2), idx(idx_bytes);
+  Dev ksc(cache_elems / kHeadDim * 4), vsc(cache_elems / kHeadDim * 4);
   Dev qidx(static_cast<size_t>(in.num_tokens) * kIdxHeads * kDim * 2);
   CHECK_TRUE(q.put(in.q) && k.put(in.k) && v.put(in.v) && qk.put(in.qk) &&
                  ring.put(in.ring) && qn.put(in.qn) && kn.put(in.kn) &&
@@ -186,6 +203,7 @@ bool run(OnecatStream st, const Inputs& in, int codec, int rank, int count,
                  pos.put(in.pos) && qsl.put(in.qsl) && bt.put(in.bt) &&
                  slots.put(in.slots) && smap.put(in.slot_map) && kc.fill(0) &&
                  vc.fill(0) && idx.fill(0xAB) && qidx.fill(0) &&
+                 ksc.fill(0) && vsc.fill(0) &&
                  rope.put(in.rope),
              "upload");
   OnecatQsaFusedPrepDesc d{};
@@ -223,8 +241,31 @@ bool run(OnecatStream st, const Inputs& in, int codec, int rank, int count,
   d.idx_shard_rank = rank;
   d.idx_shard_count = count;
   if (!in.rope.empty()) d.rope_positions = static_cast<const int32_t*>(rope.p);
+  // The step's own rows in place of the table: Q and K find theirs by the
+  // token's number, the index by two sets of rows. No table is passed.
+  const size_t row_floats = static_cast<size_t>(in.num_tokens) * 64;
+  Dev main_rows(row_floats * 4), iq_rows(row_floats * 4), ik_rows(row_floats * 4);
+  Dev ids(in.pos.size() * 4);
+  if (step_rows) {
+    std::vector<int32_t> id(in.pos.size());
+    for (size_t t = 0; t < id.size(); ++t) id[t] = static_cast<int32_t>(t);
+    CHECK_TRUE(
+        main_rows.put(host_step_rows(in.cs, in.rope.empty() ? in.pos : in.rope,
+                                     0)) &&
+            iq_rows.put(host_step_rows(in.cs, in.pos, 0)) &&
+            ik_rows.put(host_step_rows(in.cs, in.pos, -3)) && ids.put(id),
+        "step rows");
+    d.cos_sin_cache = main_rows.p;
+    d.rope_positions = static_cast<const int32_t*>(ids.p);
+    d.idx_q_rope = iq_rows.p;
+    d.idx_k_rope = ik_rows.p;
+  }
   const OnecatStatus s =
-      onecat_qsa_qk_norm_rope_kv_write_and_pre_index_fp16(&d, st);
+      kv == ONECAT_KV_FP16
+          ? onecat_qsa_qk_norm_rope_kv_write_and_pre_index_fp16(&d, st)
+          : onecat_qsa_qk_norm_rope_kv_write_and_pre_index_quant(
+                &d, kv, static_cast<float*>(ksc.p), static_cast<float*>(vsc.p),
+                st);
   if (expect_reject) {
     CHECK_TRUE(s == ONECAT_ERR_INVALID_ARG,
                "codec %d rank %d count %d accepted", codec, rank, count);
@@ -238,6 +279,8 @@ bool run(OnecatStream st, const Inputs& in, int codec, int rank, int count,
   out.k = k.get();
   out.k_cache = kc.get();
   out.v_cache = vc.get();
+  out.k_scales = ksc.get();
+  out.v_scales = vsc.get();
   out.q_idx = qidx.get();
   out.ring = ring.get();
   CHECK_TRUE(!out.idx.empty() && !out.ring.empty(), "download");
@@ -354,6 +397,51 @@ bool test_rope_positions(OnecatStream st) {
   return true;
 }
 
+// The step's own rotary rows must give every byte the table gives, with and
+// without rotary positions of their own, for FP16 and INT8 rows of the index
+// and for FP16 and INT8 KV (served: INT8 KV).
+bool test_step_rows(OnecatStream st) {
+  std::printf("[RUN ] fused d256 prep from the step's own rotary rows\n");
+  Inputs in = make_inputs();
+  const size_t rows = static_cast<size_t>(in.num_blocks) * kGroups;
+  for (bool own : {false, true}) {
+    if (own) {
+      in.rope = in.pos;
+      for (auto& p : in.rope) p = p / 2 + 1;
+    }
+    for (int codec : {0, 1}) {
+      const size_t bytes = rows * (codec == 0 ? kDim * 2 : kRowBytes);
+      for (OnecatKvCodec kv : {ONECAT_KV_FP16, ONECAT_KV_INT8_PER_TOKEN_HEAD}) {
+        Outputs want, got;
+        if (!run(st, in, codec, 0, 0, bytes, want, false, false, kv) ||
+            !run(st, in, codec, 0, 0, bytes, got, false, true, kv))
+          return false;
+        CHECK_TRUE(got.q == want.q && got.k == want.k &&
+                       got.k_cache == want.k_cache &&
+                       got.v_cache == want.v_cache &&
+                       got.k_scales == want.k_scales &&
+                       got.v_scales == want.v_scales,
+                   "Q, K or the KV cache changed (own positions %d, index "
+                   "codec %d, KV codec %d)",
+                   own, codec, static_cast<int>(kv));
+        CHECK_TRUE(got.idx == want.idx && got.q_idx == want.q_idx &&
+                       got.ring == want.ring,
+                   "the index changed (own positions %d, index codec %d, KV "
+                   "codec %d)",
+                   own, codec, static_cast<int>(kv));
+        // INT8 KV really was written: scales are there, and only then.
+        const bool scaled =
+            std::any_of(want.k_scales.begin(), want.k_scales.end(),
+                        [](uint8_t b) { return b != 0; });
+        CHECK_TRUE(scaled == (kv != ONECAT_KV_FP16), "KV codec %d not used",
+                   static_cast<int>(kv));
+      }
+    }
+  }
+  std::printf("[PASS] fused d256 prep from the step's own rotary rows\n");
+  return true;
+}
+
 }  // namespace
 
 int main() {
@@ -371,7 +459,8 @@ int main() {
     return 1;
   }
   OnecatStream st = onecat_session_compute_stream(sess);
-  const bool ok = test_fused_prep_index(st) && test_rope_positions(st);
+  const bool ok = test_fused_prep_index(st) && test_rope_positions(st) &&
+                  test_step_rows(st);
   onecat_stream_sync(st);
   onecat_session_destroy(sess);
   if (!ok || g_failures > 0) {

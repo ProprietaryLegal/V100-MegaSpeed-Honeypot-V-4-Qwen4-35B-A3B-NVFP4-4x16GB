@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
-// Modified by 1CatAI. Incorporated vLLM portions retain Apache-2.0. See NOTICE.
+// Modified by 1CatAI, and by PLI Labs in 2026. Incorporated vLLM portions retain Apache-2.0. See NOTICE.
 // 1Cat-vLLM 2.1.0 — L2 Native NVFP4 Skinny W2 & Grouped MoE Forward (SM70).
 // Covers:
 //   - M <= 8 flagship (H=2048, I=128, K=8) & Flash-Next (H=2560, I=160, K=10)
@@ -10,6 +10,7 @@
 //   - Unified `onecat_moe_nvfp4_grouped_forward` (decode + prefill + RAW)
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero getenv(). lmem == 0.
 
+#include "runtime/launch_checks.hpp"
 #include "skinny_moe_nvfp4_common.cuh"
 #include "skinny_moe_nvfp4_plan.cuh"
 #include "skinny_moe_nvfp4_split.cuh"
@@ -358,7 +359,7 @@ OnecatStatus launch_skinny_nvfp4_w2_fused_m8(
 //    - Fused HMMA884 shared_down + shared_gate in parallel y-blocks!
 // ============================================================================
 
-template <bool Vec4>
+template <bool Vec4, bool Solo = false>
 __global__ __launch_bounds__(128, 6)
 void skinny_moe_nvfp4_w2_ws_kernel(
     const uint8_t* __restrict__ qcodes, const uint8_t* __restrict__ qscales,
@@ -379,11 +380,14 @@ void skinny_moe_nvfp4_w2_ws_kernel(
   const int warp = tid >> 5, lane = tid & 31;
   const int qp = (lane >> 2) & 3;
   const int r = (lane & 3) + ((lane & 16) ? 4 : 0);
-  const int local_tile = static_cast<int>(blockIdx.y) * 4 + warp;
+  // Solo puts all 16 independent shared-expert blocks at the front of
+  // the grid. Each slot still has exactly one writer per output column.
+  const int group = static_cast<int>(Solo ? blockIdx.y : blockIdx.x);
+  const int local_tile = static_cast<int>(Solo ? blockIdx.x : blockIdx.y) * 4 + warp;
   const int tile = tile32_offset + local_tile;
 
-  if (static_cast<int>(blockIdx.x) < sh_blocks) {
-    const int tok_base = static_cast<int>(blockIdx.x) * 8;
+  if (group < sh_blocks) {
+    const int tok_base = group * 8;
     const int rows_sh = min(8, tokens - tok_base);
     if (rows_sh > 0) {
       skinny_moe_w2_shared_expert_ws_block(
@@ -395,7 +399,7 @@ void skinny_moe_nvfp4_w2_ws_kernel(
   }
 
   if (local_tile >= strip_tiles) return;
-  const int y_rem = static_cast<int>(blockIdx.x) - sh_blocks;
+  const int y_rem = group - sh_blocks;
   const int grp = (z_split > 1) ? (y_rem / z_split) : y_rem;
   const int z = (z_split > 1) ? (y_rem - grp * z_split) : 0;
   if (grp >= max_groups) return;
@@ -424,7 +428,9 @@ void skinny_moe_nvfp4_w2_ws_kernel(
     __syncwarp();
   };
 
-  if (cnt <= 8) {
+  // A top-8 plan never chooses the same expert twice in one row.
+  // Thus the solo dispatch has at most eight rows in any group.
+  if (Solo || cnt <= 8) {
     const int my_sl = (r < cnt) ? __ldg(perm + beg + r) : 0;
     const int sl0 = __shfl_sync(0xFFFFFFFFu, my_sl, 0);
     const uint4* xr0 = reinterpret_cast<const uint4*>(
@@ -723,14 +729,14 @@ namespace onecat::sm70::nvfp4_moe_detail {
 
 // The W2 call is a workspace kernel followed by a reduce over the per-slot
 // partials; `stage` (see W2Stage) picks one of them for the grouped forward.
-OnecatStatus launch_skinny_nvfp4_w2_ex(const OnecatMoeSkinnyNvfp4W2Desc* d,
-                                       const float* per_expert_scale,
-                                       OnecatStream stream, W2Stage stage) {
+template <bool kCheckOnly, bool Solo = false>
+static OnecatStatus dispatch_w2(const OnecatMoeSkinnyNvfp4W2Desc* d,
+    const float* per_expert_scale, OnecatStream stream, W2Stage stage) {
   if (!d) {
     onecat::detail::set_last_error("nvfp4_w2: null");
     return ONECAT_ERR_INVALID_ARG;
   }
-  if (d->num_tokens == 0) return ONECAT_OK;
+  if (d->num_tokens == 0 && !Solo) return ONECAT_OK;
   const int32_t M = d->num_tokens;
   const auto [H, I, tk] =
       onecat::sm70::skinny_moe_detail::w2_model_shape(d->hidden_size, d->inter_size, d->top_k);
@@ -741,6 +747,20 @@ OnecatStatus launch_skinny_nvfp4_w2_ex(const OnecatMoeSkinnyNvfp4W2Desc* d,
     onecat::detail::set_last_error("nvfp4_w2: invalid args");
     return ONECAT_ERR_INVALID_ARG;
   }
+  if constexpr (Solo || kCheckOnly) {
+    const bool solo_shape =
+        (M == 4 || M == 8) && d->hidden_size == 2048 && d->inter_size == 512 &&
+        d->top_k == 8 && d->num_experts == 256 && d->vec4_packed &&
+        d->shared_act && d->shared_down_w && d->hidden_x && d->shared_gate_w &&
+        !d->p2p_ll_handle && d->workspace &&
+        (reinterpret_cast<uintptr_t>(d->workspace) & 15u) == 0 &&
+        w2_ws_strip_tiles(M * tk, M, H, true, d->workspace_bytes) == H / 32;
+    if (Solo && !solo_shape) {
+      onecat::detail::set_last_error("solo W2 requires M4/8 H2048 I512 K8 E256 VEC4 and full shared workspace");
+      return ONECAT_ERR_INVALID_ARG;
+    }
+    if (kCheckOnly && solo_shape) return ONECAT_OK;
+  }
   const bool flagship_hcx = (H == 2048 && I == 128 && tk == 8 && M <= 64);
   const bool flashnext_hcx = (H == 2560 && tk == 10 && M <= 64);
   if (!flagship_hcx && !flashnext_hcx && d->p2p_ll_handle != nullptr) {
@@ -748,6 +768,13 @@ OnecatStatus launch_skinny_nvfp4_w2_ex(const OnecatMoeSkinnyNvfp4W2Desc* d,
         "nvfp4_w2: direct HCX push requires (H=2048, I=128, K=8) or "
         "(H=2560, K=10) with M<=64");
     return ONECAT_ERR_UNSUPPORTED;
+  }
+  if constexpr (kCheckOnly) {
+    if (!flagship_hcx || !w2_uses_fused_m8(M, H, I, tk)) return ONECAT_ERR_UNSUPPORTED;
+    OneLaunchW2Memory<8> memory{};
+    return one_launch_w2_memory(d->workspace, d->workspace_bytes, d->tile_counters,
+                                d->tile_counter_bytes, H, d->shared_act && d->shared_down_w,
+                                &memory) ? ONECAT_OK : ONECAT_ERR_INVALID_ARG;
   }
   bool dp = false;
   Nvfp4HcxTp4LlBufs bufs{};
@@ -835,7 +862,13 @@ OnecatStatus launch_skinny_nvfp4_w2_ex(const OnecatMoeSkinnyNvfp4W2Desc* d,
           static_cast<unsigned>(sh_blocks + std::max(1, mg) * z_split),
           static_cast<unsigned>(ceil_div(cur_tiles, 4)), 1u);
       if (stage != W2Stage::kReduceOnly) {
-        if (d->vec4_packed) {
+        if constexpr (Solo) {
+          const dim3 solo_grid(grid_w2.y, grid_w2.x);
+          skinny_moe_nvfp4_w2_ws_kernel<true, true><<<solo_grid, 128, 0, cs>>>(
+              qc, qs, d->w2_gscales, d->w2_global_scale_host, per_expert_scale,
+              inter, d->perm, d->gids, d->goff, hx, sa, sd, sg, ws_y, ws_sh, M,
+              H, I, mg, sh_blocks, t0, cur_tiles, strip_cols, z_split);
+        } else if (d->vec4_packed) {
           skinny_moe_nvfp4_w2_ws_kernel<true><<<grid_w2, 128, 0, cs>>>(
               qc, qs, d->w2_gscales, d->w2_global_scale_host, per_expert_scale,
               inter, d->perm, d->gids, d->goff, hx, sa, sd, sg, ws_y, ws_sh, M,
@@ -883,7 +916,27 @@ OnecatStatus launch_skinny_nvfp4_w2_ex(const OnecatMoeSkinnyNvfp4W2Desc* d,
   return check_kernel_launch("skinny_moe_nvfp4_w2_generic_kernel");
 }
 
+
+OnecatStatus launch_skinny_nvfp4_w2_ex(const OnecatMoeSkinnyNvfp4W2Desc* d,
+                                       const float* per_expert_scale,
+                                       OnecatStream stream, W2Stage stage) {
+  return dispatch_w2<false>(d, per_expert_scale, stream, stage);
+}
+
+OnecatStatus preflight_w2(const OnecatMoeSkinnyNvfp4W2Desc* d) {
+  return dispatch_w2<true>(d, nullptr, nullptr, W2Stage::kKernelAndReduce);
+}
+
 }  // namespace onecat::sm70::nvfp4_moe_detail
+
+OnecatStatus onecat::preflight::w2_solo(const OnecatMoeSkinnyNvfp4W2Desc* d) {
+  using namespace onecat::sm70::nvfp4_moe_detail;
+  return dispatch_w2<true, true>(d, nullptr, nullptr, W2Stage::kKernelAndReduce);
+}
+
+OnecatStatus onecat::preflight::w2(const OnecatMoeSkinnyNvfp4W2Desc* d) {
+  return onecat::sm70::nvfp4_moe_detail::preflight_w2(d);
+}
 
 extern "C" {
 
@@ -901,6 +954,12 @@ OnecatStatus onecat_moe_skinny_nvfp4_w2(const OnecatMoeSkinnyNvfp4W2Desc* d,
                                         OnecatStream stream) {
   return launch_skinny_nvfp4_w2_ex(d, nullptr, stream,
                                    W2Stage::kKernelAndReduce);
+}
+
+OnecatStatus onecat_moe_skinny_nvfp4_w2_solo(const OnecatMoeSkinnyNvfp4W2Desc* d,
+                                             OnecatStream stream) {
+  using namespace onecat::sm70::nvfp4_moe_detail;
+  return dispatch_w2<false, true>(d, nullptr, stream, W2Stage::kKernelAndReduce);
 }
 
 OnecatStatus onecat_moe_nvfp4_grouped_forward(

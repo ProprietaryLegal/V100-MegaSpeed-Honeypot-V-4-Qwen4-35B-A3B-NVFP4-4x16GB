@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
-// Modified by 1CatAI. Incorporated vLLM portions retain Apache-2.0. See NOTICE.
+// Modified by 1CatAI, and by PLI Labs in 2026. Incorporated vLLM portions retain Apache-2.0. See NOTICE.
 // 1Cat-vLLM 2.0.0 — L2 mHC RMSNorm, Mix, Combine, Up-Gate-Mix & 5-Way Concat (SM70).
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero env lookups. lmem == 0.
 
 #include "hc_common.cuh"
+#include "runtime/launch_checks.hpp"
 #include "kernels/norm_quant/hc_mix_generic.cuh"
 
 namespace {
@@ -1146,7 +1147,9 @@ OnecatStatus onecat_hc_combine_fp16(const OnecatHcCombineDesc* desc,
                                     "onecat_hc_combine_fp16");
 }
 
-OnecatStatus onecat_hc_combine_rms_norm_fp16(const OnecatHcCombineDesc* desc,
+extern "C++" {
+template <bool CheckOnly>
+static OnecatStatus dispatch_combine_rms_norm_fp16(const OnecatHcCombineDesc* desc,
                                              OnecatStream stream) {
   if (desc == nullptr) {
     onecat::detail::set_last_error("onecat_hc_combine_rms_norm_fp16: null desc");
@@ -1175,6 +1178,7 @@ OnecatStatus onecat_hc_combine_rms_norm_fp16(const OnecatHcCombineDesc* desc,
         "onecat_hc_combine_rms_norm_fp16: null pointer");
     return ONECAT_ERR_INVALID_ARG;
   }
+  if constexpr (CheckOnly) return ONECAT_OK;
   onecat::detail::ScopedDevice dev_guard(
       onecat::detail::unwrap_stream_device(stream));
   if (dev_guard.err != cudaSuccess) {
@@ -1216,6 +1220,16 @@ OnecatStatus onecat_hc_combine_rms_norm_fp16(const OnecatHcCombineDesc* desc,
   }
   return onecat::detail::check_cuda(cudaGetLastError(),
                                     "onecat_hc_combine_rms_norm_fp16(generic)");
+}
+
+OnecatStatus onecat::preflight::hc_combine_rms_norm_fp16(const OnecatHcCombineDesc* desc) {
+  return dispatch_combine_rms_norm_fp16<true>(desc, nullptr);
+}
+}  // extern "C++"
+
+OnecatStatus onecat_hc_combine_rms_norm_fp16(const OnecatHcCombineDesc* desc,
+                                             OnecatStream stream) {
+  return dispatch_combine_rms_norm_fp16<false>(desc, stream);
 }
 
 OnecatStatus onecat_hc_down_silu_inj(const void* x_normed, const void* w_down,

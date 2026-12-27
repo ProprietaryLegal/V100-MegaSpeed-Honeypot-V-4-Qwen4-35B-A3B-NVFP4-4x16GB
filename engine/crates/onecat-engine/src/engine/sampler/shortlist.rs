@@ -190,11 +190,23 @@ fn covers_nucleus(packed: &[f32], rows: usize, row: usize, p: &SamplingParams) -
 }
 
 pub(super) struct GatheredShortlist {
+    pub k: i32,
     pub packed: *const u32,
     /// Contiguous verify rows requiring a full-vocabulary draw.
     pub uncovered: Vec<Range<usize>>,
     /// Number of packed `f32` elements copied into `sb.h_shortlist.gathered_packed` (0 if not copied).
     pub host_packed_len: usize,
+}
+
+// Every rank must agree on the packed stride. With explicit k=20 the
+// global top 20 suffice for min-p then top-p. No full LSE is consumed.
+fn split_twenty(sampling: &[SamplingParams], per_seq: i32, host: bool) -> bool {
+    per_seq > 1
+        && !host
+        && !sampling.is_empty()
+        && sampling
+            .iter()
+            .all(|p| p.top_k == 20 && !p.logprobs && p.top_logprobs == 0)
 }
 
 fn uncovered_rows(
@@ -250,11 +262,17 @@ pub(super) fn try_gather_shortlist(
     {
         return Ok(None);
     }
+    let split = sb.split_topk
+        && sharded
+        && world_size == 4
+        && local_vocab == 62_080
+        && split_twenty(sampling, rows_per_seq, force_host_copy_r0);
+    let k = if split { 20 } else { SPARSE_TOPK_K as i32 };
     if sharded || rank == 0 {
         if logits_ptr.is_null() {
             bail!("local_topk_fp16: null logits_ptr on active rank {rank}");
         }
-        {
+        if !split {
             let mut h = sb
                 .h_shortlist
                 .lock()
@@ -269,17 +287,31 @@ pub(super) fn try_gather_shortlist(
         }
         let topk_desc = OnecatLocalTopkDesc {
             logits: logits_ptr,
-            temperatures: sb.d_temperatures.as_ptr() as *const f32,
+            temperatures: if split {
+                std::ptr::null()
+            } else {
+                sb.d_temperatures.as_ptr() as *const f32
+            },
             out_packed: sb.d_local_packed.as_mut_ptr() as *mut u32,
             num_rows,
             local_vocab_size: local_vocab,
             vocab_offset,
-            k: SPARSE_TOPK_K as i32,
+            k,
             rows_per_seq,
             logits_fp32: false,
             ..OnecatLocalTopkDesc::default()
         };
-        ops_spec::local_topk_fp16(&topk_desc, stream)?;
+        if split {
+            // TP4 gathers reserve 4*130 words per row. The eight local
+            // lists use 8*20*2 before all_gather overwrites the same space.
+            let scratch = sb
+                .d_gather_packed
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("split top-20 requires TP4 gather storage"))?;
+            ops_spec::local_bounded_topk_fp16(&topk_desc, scratch, stream)?;
+        } else {
+            ops_spec::local_topk_fp16(&topk_desc, stream)?;
+        }
     }
     let packed = if sharded && world_size > 1 {
         let d_gather = sb
@@ -291,7 +323,7 @@ pub(super) fn try_gather_shortlist(
             c,
             DevicePtr::from_buf(&sb.d_local_packed),
             DeviceMutPtr::from_buf(d_gather),
-            (num_rows as usize) * SPARSE_TOPK_PACK_STRIDE,
+            (num_rows as usize) * ops_spec::sparse_topk_packed_u32_stride(k as usize),
             OnecatDtype::ONECAT_DTYPE_INT32,
             stream,
         )?;
@@ -330,6 +362,7 @@ pub(super) fn try_gather_shortlist(
         }
     }
     Ok(Some(GatheredShortlist {
+        k,
         packed: packed.as_ptr() as *const u32,
         uncovered,
         host_packed_len,
@@ -339,6 +372,45 @@ pub(super) fn try_gather_shortlist(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_twenty_only_for_bounded_device_draws() {
+        let regular = SamplingParams {
+            temperature: 1.0,
+            top_k: 20,
+            top_p: 0.95,
+            ..Default::default()
+        };
+        for k in 1..=7 {
+            assert!(split_twenty(std::slice::from_ref(&regular), k + 1, false));
+        }
+        assert!(!split_twenty(std::slice::from_ref(&regular), 1, false));
+        assert!(!split_twenty(std::slice::from_ref(&regular), 8, true));
+        for alt in [
+            SamplingParams {
+                top_k: 21,
+                ..regular.clone()
+            },
+            SamplingParams {
+                top_k: 0,
+                ..regular.clone()
+            },
+            SamplingParams {
+                top_k: -1,
+                ..regular.clone()
+            },
+            SamplingParams {
+                top_logprobs: 1,
+                ..regular.clone()
+            },
+            SamplingParams {
+                logprobs: true,
+                ..regular.clone()
+            },
+        ] {
+            assert!(!split_twenty(&[regular.clone(), alt], 8, false));
+        }
+    }
 
     #[test]
     fn only_bounded_or_greedy_rows_can_use_a_shortlist() {

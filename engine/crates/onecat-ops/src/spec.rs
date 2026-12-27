@@ -482,6 +482,19 @@ pub fn local_topk_fp16(desc: &OnecatLocalTopkDesc, stream: OnecatStream) -> Resu
     Ok(())
 }
 
+/// Exact bounded top 20, with no logsumexp or probe. The temporary buffer
+/// holds eight top-20 lists per row until the local merge on this stream.
+pub fn local_bounded_topk_fp16(
+    desc: &OnecatLocalTopkDesc,
+    scratch: &DeviceBuffer,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_local_bounded_topk_fp16(desc, scratch.as_mut_ptr(), scratch.len(), stream)
+    })?;
+    Ok(())
+}
+
 #[inline]
 pub fn tp_merge_topk_and_sample(
     desc: &OnecatTpMergeSampleDesc,
@@ -650,6 +663,18 @@ pub fn spec_selector_score_and_walk_greedy(
     stream: OnecatStream,
 ) -> Result<()> {
     check(unsafe { ffi::onecat_spec_selector_score_and_walk_greedy(desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn spec_selector_score_and_walk_cdf(
+    desc: &OnecatSpecSelectorDesc,
+    draws: DevicePtr,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_spec_selector_score_and_walk_cdf(desc, draws.as_typed_ptr::<f32>(), stream)
+    })?;
     Ok(())
 }
 

@@ -403,6 +403,8 @@ pub(super) fn pack_hc_and_attn_weights(
     use_hc: bool,
     tp_size: usize,
     nvlink_full_mesh: bool,
+    hc_in_place: bool,
+    pp4: bool,
     total_vram_bytes: u64,
     rank: usize,
     hidden_size: i32,
@@ -421,9 +423,12 @@ pub(super) fn pack_hc_and_attn_weights(
     let live_free_init = onecat_ops::runtime::device_query(sess.device_id())
         .ok()
         .map_or(usize::MAX, |info| info.free_vram_bytes as usize);
-    let skip_opt_hc_m8 = !use_hc_1hop && (tight_vram || live_free_init < 2 * 1024 * 1024 * 1024);
+    let skip_opt_hc_m8 = !pp4
+        && !use_hc_1hop
+        && (hc_in_place || tight_vram || live_free_init < 2 * 1024 * 1024 * 1024);
     let has_opt_m8_headroom = |needed_bytes: usize| -> bool {
-        onecat_ops::runtime::device_query(sess.device_id())
+        // PP4 budgets the complete TP1 projection packs. Propagate any failed allocation.
+        pp4 || onecat_ops::runtime::device_query(sess.device_id())
             .ok()
             .is_none_or(|info| {
                 // Keep >= 1 GiB free for KV/GDN/deferred runtime when packing optional decode M8 weights.

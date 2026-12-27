@@ -418,12 +418,14 @@ pub(crate) fn estimate_dcp_scratch_bytes(
     let lq = local_q as u64;
     let q_slice = mt * lq * (head_dim as u64) * 2;
     let slot_bytes = (q_slice + mt * lq * 4).next_multiple_of(16);
-    let send_bytes = if dcp_size == 2 {
-        slot_bytes
+    // Two shards exchange as a pair (own + peer query, one slot back); more gather from every card.
+    let (tp, dcp) = (tp_size as u64, dcp_size as u64);
+    let (q_slices, recv_slots) = if dcp_size == 2 {
+        (2, 1)
     } else {
-        (dcp_size as u64) * slot_bytes
+        (tp, tp * dcp)
     };
-    (tp_size as u64) * (q_slice + send_bytes) + (dcp_size as u64) * slot_bytes + mt * 4
+    q_slices * q_slice + (dcp + recv_slots) * slot_bytes + mt * 4
 }
 
 pub(crate) fn bytes_per_linear_param(model_cfg: &ModelConfig) -> f64 {

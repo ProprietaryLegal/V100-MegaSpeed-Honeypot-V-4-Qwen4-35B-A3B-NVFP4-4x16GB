@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
-// Modified by 1CatAI. Incorporated vLLM portions retain Apache-2.0. See NOTICE.
+// Modified by 1CatAI, and by PLI Labs in 2026. Incorporated vLLM portions retain Apache-2.0. See NOTICE.
 // 1Cat-vLLM 2.0.0 — L2 Signed-INT8 QPN8 Quant-Pack & K=2048 HMMA884 GEMM (SM70).
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero env lookups. lmem == 0.
 
+#include "runtime/launch_checks.hpp"
 #include "dense_tiled_hmma.cuh"
 #include "fp8_gemm_common.cuh"
 #include "fp8_rows_sm70.cuh"
@@ -987,9 +988,10 @@ OnecatStatus launch_int8_qpn8_wmma_sm70(
 
 }  // namespace
 
-extern "C" OnecatStatus onecat_int8_qpn8_quant_pack_fp16(
-    const void* const* srcs, const int32_t* n_list, int32_t num_srcs,
-    void* dst_codes, void* dst_scales_f16, int32_t k, OnecatStream stream) {
+template <bool kCheckOnly>
+static OnecatStatus dispatch_pack_int8(const void* const* srcs, const int32_t* n_list,
+    int32_t num_srcs, void* dst_codes, void* dst_scales_f16, int32_t k,
+    OnecatStream stream) {
   if (srcs == nullptr || n_list == nullptr || dst_codes == nullptr ||
       dst_scales_f16 == nullptr || num_srcs <= 0 || num_srcs > 5 || k <= 0 ||
       (k % 128) != 0) {
@@ -1029,6 +1031,7 @@ extern "C" OnecatStatus onecat_int8_qpn8_quant_pack_fp16(
         "onecat_int8_qpn8_quant_pack_fp16: total_n must be multiple of 32");
     return ONECAT_ERR_INVALID_ARG;
   }
+  if constexpr (kCheckOnly) return ONECAT_OK;
   onecat::detail::ScopedDevice dev_guard(
       onecat::detail::unwrap_stream_device(stream));
   if (dev_guard.err != cudaSuccess) {
@@ -1044,8 +1047,20 @@ extern "C" OnecatStatus onecat_int8_qpn8_quant_pack_fp16(
   return check_kernel_launch("int8_qpn8_quant_pack_concat_kernel");
 }
 
-extern "C" OnecatStatus onecat_gemm_int8_qpn8_sm70(
-    const OnecatGemmInt8Qpn8Desc* desc, OnecatStream stream) {
+OnecatStatus onecat::preflight::pack_int8(const void* const* srcs, const int32_t* n_list,
+    int32_t num_srcs, void* dst_codes, void* dst_scales_f16, int32_t k) {
+  return dispatch_pack_int8<true>(srcs, n_list, num_srcs, dst_codes, dst_scales_f16, k, nullptr);
+}
+
+extern "C" OnecatStatus onecat_int8_qpn8_quant_pack_fp16(
+    const void* const* srcs, const int32_t* n_list, int32_t num_srcs,
+    void* dst_codes, void* dst_scales_f16, int32_t k, OnecatStream stream) {
+  return dispatch_pack_int8<false>(srcs, n_list, num_srcs, dst_codes, dst_scales_f16, k, stream);
+}
+
+template <bool kCheckOnly>
+static OnecatStatus dispatch_int8(const OnecatGemmInt8Qpn8Desc* desc,
+    OnecatStream stream) {
   if (desc == nullptr) {
     onecat::detail::set_last_error("onecat_gemm_int8_qpn8_sm70: null desc");
     return ONECAT_ERR_INVALID_ARG;
@@ -1093,6 +1108,7 @@ extern "C" OnecatStatus onecat_gemm_int8_qpn8_sm70(
     return ONECAT_ERR_INVALID_ARG;
   }
 
+  if constexpr (kCheckOnly) return ONECAT_OK;
   onecat::detail::ScopedDevice dev_guard(
       onecat::detail::unwrap_stream_device(stream));
   if (dev_guard.err != cudaSuccess) {
@@ -1313,4 +1329,13 @@ extern "C" OnecatStatus onecat_gemm_int8_qpn8_sm70(
     }
   }
   return ONECAT_OK;
+}
+
+OnecatStatus onecat::preflight::int8(const OnecatGemmInt8Qpn8Desc* desc) {
+  return dispatch_int8<true>(desc, nullptr);
+}
+
+extern "C" OnecatStatus onecat_gemm_int8_qpn8_sm70(
+    const OnecatGemmInt8Qpn8Desc* desc, OnecatStream stream) {
+  return dispatch_int8<false>(desc, stream);
 }

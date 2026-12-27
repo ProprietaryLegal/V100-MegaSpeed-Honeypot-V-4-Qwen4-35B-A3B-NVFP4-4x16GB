@@ -548,3 +548,32 @@ fn main_release_without_replay_frees_only_requested_slots() {
     assert_eq!(mapper.translate(1), live);
     mapper.assert_invariants().unwrap();
 }
+
+#[test]
+fn wide_accept_or_stop_leaves_only_the_confirmed_anchor_and_prefix() {
+    for j in 0..16 {
+        for live in [true, false] {
+            let mut map = GdnSlotMapper::new(40, 8, 2);
+            let mut t = GdnReplayTracker::new(true, map.phys_total(), 4, 8);
+            let p = map.acquire_or_reset(0);
+            t.begin_verify_round(16);
+            let out = std::array::from_fn::<_, 16, _>(|n| n as i32 + 1);
+            assert_eq!(t.prepare_verify_seq(&mut map, 0, 3, &out, true), (p, 0, 6));
+            t.commit_verify_accept(&mut map, &[j], &[if live { 3 } else { -1 }], 1, true);
+            assert_eq!(map.active_phys_count(), usize::from(live));
+            if live {
+                assert_eq!(map.translate(1 + j), p);
+                t.begin_verify_round(8);
+                let next = [21, 22, 23, 24, 25, 26, 27, 28];
+                assert_eq!(
+                    t.prepare_verify_seq(&mut map, j + 1, 3, &next, true),
+                    (p, j + 1, 7)
+                );
+                t.commit_verify_accept(&mut map, &[0], &[3], 1, true);
+                let flush = t.take_pending_replays(&map, &[21]);
+                assert_eq!(flush.len(), 1);
+                assert_eq!(flush[0].1, 1);
+            }
+        }
+    }
+}

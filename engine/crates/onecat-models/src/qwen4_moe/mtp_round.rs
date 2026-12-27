@@ -587,6 +587,7 @@ impl Qwen4MoeRank {
                         stream,
                         ple_stream,
                         ple_async,
+                        Default::default(),
                     )?;
                 }
             }

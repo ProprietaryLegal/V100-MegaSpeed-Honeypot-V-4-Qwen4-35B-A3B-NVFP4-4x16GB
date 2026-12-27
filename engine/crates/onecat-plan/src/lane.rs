@@ -289,8 +289,12 @@ impl PrefillLanePlan {
             }
         } else if plan.enabled && model_cfg.family == ModelFamily::Qwen4Moe {
             let tp = config.tp_size.max(1);
-            plan.estimated_vram_reserve_bytes =
-                estimate_qwen4_lane_reserve_bytes(config, model_cfg, plan.chunk_full);
+            plan.estimated_vram_reserve_bytes = estimate_qwen4_lane_reserve_bytes(
+                config,
+                model_cfg,
+                plan.chunk_full,
+                crate::step_rope::step_rope_switched_on(),
+            );
             let min_required = (plan.estimated_vram_reserve_bytes as u64)
                 .saturating_add(MIN_KV_HEADROOM_BYTES as u64);
             if post_weights_free_vram_bytes < min_required {
@@ -409,6 +413,7 @@ fn estimate_qwen4_lane_reserve_bytes(
     config: &EngineConfig,
     model_cfg: &ModelConfig,
     max_chunk_tokens: usize,
+    step_rope: bool,
 ) -> usize {
     let tp = config.tp_size.max(1);
     let max_t = max_chunk_tokens.max(1).next_multiple_of(4);
@@ -494,6 +499,12 @@ fn estimate_qwen4_lane_reserve_bytes(
         .saturating_add(router_idx_bytes)
         .saturating_add(dcp_bytes)
         .saturating_add(hc_peer_bytes)
+        .saturating_add(crate::step_rope::lane_step_rope_bytes(
+            step_rope,
+            max_t,
+            (model_cfg.head_dim / 4).max(64),
+            128,
+        ))
         .saturating_add(16 * 1024 * 1024);
     let lane_scratch = LANE_ACTIVATION_SCRATCH_BYTES.max(lane_ws.saturating_add(lane_acts));
     let comm_bytes = if tp > 1 { LANE_COMM_STAGING_BYTES } else { 0 };

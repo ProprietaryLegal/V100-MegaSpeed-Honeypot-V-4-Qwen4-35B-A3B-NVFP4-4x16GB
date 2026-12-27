@@ -92,6 +92,36 @@ pub(crate) fn extra_mtp_kv_layers(
 }
 
 impl VramBudget {
+    pub(crate) fn check_minimum(&self, min_total_vram: u64, min_free_vram: u64) -> Result<()> {
+        if self.num_kv_blocks < 16 {
+            let gib = 1024.0 * 1024.0 * 1024.0;
+            let total_gib = min_total_vram as f64 / gib;
+            let free_gib = min_free_vram as f64 / gib;
+            let usable_gib = self.usable_vram_bytes as f64 / gib;
+            let weights_gib = self.estimated_weights_bytes as f64 / gib;
+            let scratch_gib = self.activation_workspace_bytes as f64 / gib;
+            let gdn_gib = self.gdn_state_bytes as f64 / gib;
+            let occupied_hint = if min_total_vram > 0 && min_free_vram * 5 < min_total_vram * 4 {
+                format!(
+                    "; note: only {free_gib:.2}/{total_gib:.2} GiB GPU VRAM is currently free \
+                     (another process may be occupying {:.2} GiB)",
+                    min_total_vram.saturating_sub(min_free_vram) as f64 / gib
+                )
+            } else {
+                String::new()
+            };
+            bail!(
+                "insufficient VRAM for KV cache: only {} blocks ({} tokens) available after {weights_gib:.2} GiB weights \
+                 (usable={usable_gib:.2} GiB of {total_gib:.2} GiB total / {free_gib:.2} GiB free, \
+                 scratch+reserves={scratch_gib:.2} GiB, gdn={gdn_gib:.2} GiB; \
+                 try --kv-codec fp8/int8, lower --max-concurrency, or higher --gpu-memory-util){occupied_hint}",
+                self.num_kv_blocks,
+                self.kv_capacity_tokens,
+            );
+        }
+        Ok(())
+    }
+
     /// After loading the arena, count its bytes exactly once. Keep the pre-load limit even
     /// if other processes released memory, and never spend bytes a concurrent user took.
     pub fn for_loaded_rank(&self, arena: u64, free_after_load: u64, block_size: usize) -> Self {
@@ -147,6 +177,7 @@ impl VramBudget {
         let block_size = config.block_size.max(1);
         let max_indexable = (i32::MAX as usize) / block_size - 1;
         let hard_max = match model_cfg.family {
+            ModelFamily::Qwen4Moe if config.pp_size == 4 => conservative,
             ModelFamily::Qwen35Dense | ModelFamily::Inkling2 | ModelFamily::MuseGlimmer => {
                 conservative
             }

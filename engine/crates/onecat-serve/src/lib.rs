@@ -30,6 +30,7 @@ pub mod parsers;
 pub mod pd_api;
 pub mod pd_client;
 mod pd_wire_bin;
+pub mod pp4;
 mod progress_timeout;
 pub mod responses;
 mod responses_stream;

@@ -10,10 +10,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use onecat_ops::DeviceInfo;
 use serde_json::json;
 
-use crate::QsaIndexMode;
+use super::estimate_dcp_scratch_bytes;
 use crate::{
-    DEFAULT_AUTO_MAX_CONCURRENCY, EngineConfig, KvCodecKind, ModelConfig, SM70ExecutionPlan,
-    format_tight_capacity_warning,
+    DEFAULT_AUTO_MAX_CONCURRENCY, EngineConfig, KvCodecKind, ModelConfig, QsaIndexMode,
+    SM70ExecutionPlan, format_tight_capacity_warning,
 };
 
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -716,6 +716,9 @@ fn compact_lane_preserves_wider_restricted_chunks_and_explicit_small_caps() {
         nvlink_full_mesh: true,
         compact: true,
         enabled: true,
+        reserve_clock: false,
+        copy_wide: false,
+        q4_links: Default::default(),
     };
     let plan = policy.resolve(&cfg, gpu, &model, 4096, 16 * GIB);
     assert!(plan.enabled);
@@ -797,4 +800,24 @@ fn sharded_index_needs_a_qsa_model() {
         .unwrap_err()
         .to_string();
     assert!(err.contains("QSA indexer"), "{err}");
+}
+
+/// The same arithmetic as `DcpAttentionState::alloc` in onecat-models (its test has the same numbers).
+#[test]
+fn pair_exchange_scratch_counts_the_cards_that_take_part() {
+    const Q: u64 = 8 << 20;
+    const SLOT: u64 = (8 << 20) + (64 << 10);
+    assert_eq!(
+        estimate_dcp_scratch_bytes(4, 2, 4096, 4, 256),
+        2 * Q + 3 * SLOT + 4096 * 4
+    );
+    assert_eq!(
+        estimate_dcp_scratch_bytes(2, 2, 4096, 8, 256),
+        2 * (2 * Q + 3 * SLOT) + 4096 * 4
+    );
+    assert_eq!(
+        estimate_dcp_scratch_bytes(4, 4, 4096, 4, 256),
+        4 * Q + 20 * SLOT + 4096 * 4
+    );
+    assert_eq!(estimate_dcp_scratch_bytes(4, 1, 4096, 4, 256), 0);
 }

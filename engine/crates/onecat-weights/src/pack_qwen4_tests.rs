@@ -62,24 +62,22 @@ pub(super) fn write_st(path: &Path, items: &[(&str, &str, Vec<usize>, Vec<u8>)])
     f.write_all(&payload).unwrap();
 }
 
-#[test]
-fn synthetic_qwen4_moe_ple_dflash2_packs_tp2() {
-    let tmp = TmpGuard::new("tp2");
+pub(super) fn mini_with_draft(tmp: &TmpGuard, layers: usize) -> (PathBuf, PathBuf) {
     let mdir = tmp.0.join("qwen4_mini");
     let dfdir = tmp.0.join("dflash2_mini");
-    let odir = tmp.0.join("out");
     fs::create_dir_all(mdir.join("tokenizer-compat")).unwrap();
     fs::create_dir_all(&dfdir).unwrap();
 
     let cfg = json!({
         "architectures": ["Qwen4MoeForConditionalGeneration"],
         "text_config": {
-            "hidden_size": 16, "vocab_size": 8, "num_hidden_layers": 2,
+            "hidden_size": 16, "vocab_size": 8, "num_hidden_layers": layers,
             "hc_count": 2, "hc_lowrank": 4, "num_attention_heads": 2, "num_key_value_heads": 1,
             "head_dim": 8, "linear_num_key_heads": 2, "linear_num_value_heads": 2,
             "linear_key_head_dim": 4, "linear_value_head_dim": 4,
             "num_experts": 2, "moe_intermediate_size": 16, "shared_expert_intermediate_size": 8,
-            "layer_types": ["linear_attention", "full_attention"], "ple_layer_ids": [2], "eos_token_id": 248044
+            "layer_types": (0..layers).map(|i| if i % 2 == 0 { "linear_attention" } else { "full_attention" }).collect::<Vec<_>>(),
+            "ple_layer_ids": [2], "eos_token_id": 248044
         }
     });
     fs::write(mdir.join("config.json"), serde_json::to_vec(&cfg).unwrap()).unwrap();
@@ -403,7 +401,11 @@ fn synthetic_qwen4_moe_ple_dflash2_packs_tp2() {
                 .map(|(k, d, s, b)| (k.as_str(), *d, s.clone(), b.clone())),
         )
         .collect();
-    write_st(&mdir.join("model.safetensors"), &all_refs);
+    if layers == 2 {
+        write_st(&mdir.join("model.safetensors"), &all_refs);
+    } else {
+        super::pp_tests::write_many_layers(&mdir, layers, &all_refs);
+    }
 
     fs::write(
         dfdir.join("config.json"),
@@ -514,6 +516,14 @@ fn synthetic_qwen4_moe_ple_dflash2_packs_tp2() {
         ],
     );
 
+    (mdir, dfdir)
+}
+
+#[test]
+fn synthetic_qwen4_moe_ple_dflash2_packs_tp2() {
+    let tmp = TmpGuard::new("tp2");
+    let (mdir, dfdir) = mini_with_draft(&tmp, 2);
+    let odir = tmp.0.join("out");
     let summary = pack_qwen4_to_onecw(
         &mdir,
         &odir,

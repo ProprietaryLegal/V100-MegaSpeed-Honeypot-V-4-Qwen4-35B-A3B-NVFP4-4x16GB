@@ -422,12 +422,15 @@ pub(crate) fn emit_sharded_phase(
     dflash: Option<&(RawSafetensorsStore, Value)>,
     mtp_src: Option<&MtpPackSource>,
     tp: usize,
+    layers: std::ops::Range<usize>,
 ) -> Result<()> {
-    let lm_pref = format!("{}.lm_head.weight", spec.prefix);
-    if let Some(lm_key) = store.resolve_key(&["lm_head.weight", &lm_pref]) {
-        emit_sharded_fp16(writers, store, &lm_key, "lm_head.weight", 0)?;
-    } else if !spec.tie_word_embeddings {
-        bail!("lm_head.weight missing in Qwen4 checkpoint (and tie_word_embeddings=false)");
+    if layers.end == spec.num_layers {
+        let lm_pref = format!("{}.lm_head.weight", spec.prefix);
+        if let Some(lm_key) = store.resolve_key(&["lm_head.weight", &lm_pref]) {
+            emit_sharded_fp16(writers, store, &lm_key, "lm_head.weight", 0)?;
+        } else if !spec.tie_word_embeddings {
+            bail!("lm_head.weight missing in Qwen4 checkpoint (and tie_word_embeddings=false)");
+        }
     }
 
     let total_threads = packer_threads();
@@ -443,10 +446,10 @@ pub(crate) fn emit_sharded_phase(
     let expert_threads = (total_threads / layer_workers).max(1);
 
     run_ordered_pipeline(
-        spec.num_layers,
+        layers.len(),
         max_in_flight,
         layer_workers,
-        |i| prepare_qwen4_layer(store, spec, tp, i, expert_threads),
+        |i| prepare_qwen4_layer(store, spec, tp, layers.start + i, expert_threads),
         |_i, layer| write_qwen4_layer(writers, &layer),
     )?;
 

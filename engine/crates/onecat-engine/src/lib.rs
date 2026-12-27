@@ -8,6 +8,8 @@ mod gguf_tokenizer_tests;
 mod pd_decode;
 pub mod pd_disagg;
 pub mod pd_wire;
+pub mod pp4;
+pub mod pp4_rounds;
 pub mod pp_worker;
 pub mod prompt_token_cache;
 pub mod request;

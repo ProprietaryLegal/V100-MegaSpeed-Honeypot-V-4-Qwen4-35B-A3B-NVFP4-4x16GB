@@ -36,6 +36,7 @@ pub struct GdnLayerStorage {
 
 /// Optional 3-in-1 GDN speculative verify + deferred replay state.
 pub struct GdnReplayState {
+    pub wide_history: bool,
     pub enabled: bool,
     pub rbuf_nmax: usize,
     pub rbuf_layer_bytes: usize,

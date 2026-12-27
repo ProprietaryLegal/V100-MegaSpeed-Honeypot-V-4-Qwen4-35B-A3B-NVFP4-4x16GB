@@ -502,6 +502,8 @@ impl Qwen4ExecView<'_> {
         let was_async = ple_scratch.pending_async_wait.replace(false);
         if was_async {
             ops_mem::stream_wait_event(stream, &ple_scratch.h2d_done)?;
+            self.trace
+                .end(crate::blocks::read_clock::Part::WordWait, stream)?;
         }
         // Fused key + value projection (1 INT8 QPN8 launch at 1 <= M <= 32, cuBLAS for M > 32)
         let mut kv_fused = false;

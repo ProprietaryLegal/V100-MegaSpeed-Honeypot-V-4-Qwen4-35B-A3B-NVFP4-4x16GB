@@ -714,6 +714,26 @@ pub fn validate_media_support(
     Ok(())
 }
 
+// A local Qwen4 pipeline partitions only the text model. Reject before
+// consulting the picture cache, resolving a URL or decoding any payload.
+fn validate_request_media(
+    media_parts: &[MediaPart],
+    has_vision_tower: bool,
+    served_name: &str,
+    local_pp4: bool,
+) -> Result<()> {
+    if local_pp4
+        && media_parts
+            .iter()
+            .any(|part| matches!(part, MediaPart::Image { .. } | MediaPart::Video { .. }))
+    {
+        bail!(
+            "vision_unsupported: Qwen4 PP4 serves text only. Remove images and videos from this request."
+        );
+    }
+    validate_media_support(media_parts, has_vision_tower, served_name)
+}
+
 /// Non-blocking async preparation for mixed `MediaPart` lists with bounded fetch concurrency.
 pub async fn prepare_media_prompt_async(
     state: &ServeState,
@@ -721,10 +741,11 @@ pub async fn prepare_media_prompt_async(
     rendered_text: &str,
     request_bounds: VisionPixelBounds,
 ) -> Result<PreparedMultimodalPrompt> {
-    validate_media_support(
+    validate_request_media(
         media_parts,
         state.engine.has_vision_tower(),
         &state.served_name,
+        state.engine.plan().qwen4_stages.is_some(),
     )?;
     let policy = &state.ops.config.media_policy;
     let desk = PictureDesk {
@@ -761,3 +782,7 @@ mod picture_cache_tests;
 #[cfg(test)]
 #[path = "vision_input_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "pp4_media_tests.rs"]
+mod pp4_media_tests;

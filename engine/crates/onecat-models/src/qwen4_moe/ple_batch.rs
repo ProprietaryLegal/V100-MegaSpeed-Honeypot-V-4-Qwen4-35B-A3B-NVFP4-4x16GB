@@ -93,7 +93,10 @@ impl PleShared {
         compute_stream: OnecatStream,
         h2d_stream: OnecatStream,
         overlap_layer0: bool,
+        trace: crate::blocks::read_clock::Trace<'_>,
     ) -> Result<()> {
+        use crate::blocks::read_clock::Part;
+        trace.end(Part::Setup, compute_stream)?;
         let emb_dim = 16 * self.table.row_dim;
         let span = |s: usize| query_start_loc[s] as usize..query_start_loc[s + 1] as usize;
         let ready = match scratch.ahead {
@@ -130,18 +133,22 @@ impl PleShared {
             );
             slot_idx
         };
-        scratch.submit_ple_h2d(
-            if ready > 0 {
-                &scratch.ahead_ring
-            } else {
-                &scratch.pinned_ring
-            },
-            slot_idx,
-            num_tokens * emb_dim * 2,
-            Some(compute_stream),
-            h2d_stream,
-            overlap_layer0,
-        )
+        trace.end(Part::WordLookup, compute_stream)?;
+        trace.upload(h2d_stream, || {
+            scratch.submit_ple_h2d(
+                if ready > 0 {
+                    &scratch.ahead_ring
+                } else {
+                    &scratch.pinned_ring
+                },
+                slot_idx,
+                num_tokens * emb_dim * 2,
+                Some(compute_stream),
+                h2d_stream,
+                overlap_layer0,
+            )
+        })?;
+        trace.end(Part::WordSubmit, compute_stream)
     }
 
     /// Looks up the rows of `next`, the tokens expected after those of the step just launched for

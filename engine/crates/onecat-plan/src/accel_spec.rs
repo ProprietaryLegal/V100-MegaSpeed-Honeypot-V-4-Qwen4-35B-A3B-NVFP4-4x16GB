@@ -65,10 +65,13 @@ pub(crate) struct DrafterPresence {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct OnecwPackProbe {
     pub(crate) drafters: DrafterPresence,
+    /// Local rows and width of the DFlash2 predecessor word table.
+    pub(crate) selector_shape: Option<(usize, usize)>,
     pub(crate) arena_bytes: u64,
     pub(crate) tp_size: usize,
     pub(crate) pp_size: usize,
     pub(crate) pp_stage: usize,
+    pub(crate) local_qwen4_stage: bool,
     pub(crate) use_hc: bool,
     pub(crate) qsa_indexer: QsaIndexer,
     pub(crate) mtp_kv_layers: usize,
@@ -153,12 +156,24 @@ pub(crate) fn probe_onecw_pack(pack_dir: &Path) -> Option<OnecwPackProbe> {
     let mut buf = vec![0u8; manifest_bytes as usize];
     file.read_exact(&mut buf).ok()?;
     let manifest: MinimalOnecwManifest = serde_json::from_slice(&buf).ok()?;
+    let local_qwen4_stage = manifest.tp_size == 1
+        && manifest.pp_size == 4
+        && crate::qwen4_pp::matches_stage(
+            &hdr,
+            &buf,
+            file.metadata().ok()?.len(),
+            manifest
+                .tensors
+                .iter()
+                .map(|t| (t.name.as_str(), t.offset, t.nbytes)),
+        );
 
     let mut has_df_meta = false;
     let mut df_meta_span: Option<(u64, u64)> = None;
     let mut has_df_fc = false;
     let mut has_sel_hp = false;
     let mut has_sel_pred = false;
+    let mut selector_shape = None;
     let mut has_sel_succ = false;
     let mut has_mtp_fc = false;
     let mut has_dspark_meta = false;
@@ -198,7 +213,16 @@ pub(crate) fn probe_onecw_pack(pack_dir: &Path) -> Option<OnecwPackProbe> {
                 has_fp16_lm_head = true;
             }
             "dflash2.candidate_selector.hidden_projection.weight" => has_sel_hp = true,
-            "dflash2.candidate_selector.predecessor_codebook" => has_sel_pred = true,
+            "dflash2.candidate_selector.predecessor_codebook" => {
+                has_sel_pred = true;
+                if let &[rows, width] = t.shape.as_slice()
+                    && rows > 0
+                    && width > 0
+                    && width <= i32::MAX as i64
+                {
+                    selector_shape = Some((rows as usize, width as usize));
+                }
+            }
             "dflash2.candidate_selector.successor_codebook" => has_sel_succ = true,
             "mtp.fc.weight"
             | "mtp.fc.weight_packed"
@@ -297,6 +321,8 @@ pub(crate) fn probe_onecw_pack(pack_dir: &Path) -> Option<OnecwPackProbe> {
         0
     };
     Some(OnecwPackProbe {
+        local_qwen4_stage,
+        selector_shape,
         drafters: DrafterPresence {
             has_dflash2,
             has_dflash2_selector: has_dflash2 && has_sel_hp && has_sel_pred && has_sel_succ,
@@ -351,7 +377,13 @@ fn probe_onecw_arena_bytes(path: &Path) -> Option<u64> {
 }
 
 pub(crate) fn probe_onecw_drafters(pack_dir: &Path) -> Option<DrafterPresence> {
-    probe_onecw_pack(pack_dir).map(|p| p.drafters)
+    let p = probe_onecw_pack(pack_dir)?;
+    if p.local_qwen4_stage && p.pp_stage == 0 {
+        return probe_onecw_pack(&crate::qwen4_pp::stage_dir(pack_dir, 3))
+            .filter(|last| last.local_qwen4_stage && last.pp_stage == 3)
+            .map(|last| last.drafters);
+    }
+    Some(p.drafters)
 }
 
 /// Canonical DFlash2 presence check shared by `ModelConfig::load`, `onecat plan`, `bench`,

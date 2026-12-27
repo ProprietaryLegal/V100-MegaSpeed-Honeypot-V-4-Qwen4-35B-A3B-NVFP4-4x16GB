@@ -48,7 +48,7 @@ pub(super) fn resolve_hc_weights(
 }
 
 pub(super) struct EmbedAndLmHead {
-    pub(super) vocab_embed: VocabParallelEmbed,
+    pub(super) vocab_embed: Option<VocabParallelEmbed>,
     pub(super) lm_head: LmHeadWeight,
     pub(super) lm_head_vocab_local: i32,
     pub(super) lm_head_vocab_offset: i32,
@@ -64,14 +64,27 @@ pub(super) fn resolve_embed_and_lm_head(
     vocab_size: i32,
     use_hc: bool,
 ) -> Result<EmbedAndLmHead> {
-    let vocab_embed = VocabParallelEmbed::resolve_from_arena(
-        arena,
-        "embed_tokens.weight",
-        vocab_size,
-        model_cfg.hidden_size as i32,
-        rank,
-        tp_size,
-    )?;
+    let words = || {
+        VocabParallelEmbed::resolve_from_arena(
+            arena,
+            "embed_tokens.weight",
+            vocab_size,
+            model_cfg.hidden_size as i32,
+            rank,
+            tp_size,
+        )
+    };
+    if arena.header.pp_size == 4 && arena.header.reserved != 3 {
+        return Ok(EmbedAndLmHead {
+            vocab_embed: (arena.header.reserved == 0).then(words).transpose()?,
+            lm_head: LmHeadWeight::Inactive,
+            lm_head_vocab_local: 0,
+            lm_head_vocab_offset: 0,
+            lm_head_sharded: false,
+            final_norm: DevicePtr::null(),
+        });
+    }
+    let vocab_embed = words()?;
     let embed_tokens = vocab_embed.weight_ptr();
     let (lm_head, lm_head_vocab_local, lm_head_vocab_offset, lm_head_sharded) =
         match LinearWeight::resolve_opt(arena, "lm_head")? {
@@ -103,7 +116,7 @@ pub(super) fn resolve_embed_and_lm_head(
     };
 
     Ok(EmbedAndLmHead {
-        vocab_embed,
+        vocab_embed: Some(vocab_embed),
         lm_head,
         lm_head_vocab_local,
         lm_head_vocab_offset,
@@ -370,14 +383,15 @@ pub(super) fn resolve_target_layers(
     model_cfg: &ModelConfig,
     use_hc: bool,
 ) -> Result<ResolvedLayers> {
-    let mut layers = Vec::with_capacity(model_cfg.num_hidden_layers);
+    let range = super::pp4::layer_range(arena, model_cfg.num_hidden_layers)?;
+    let mut layers = Vec::with_capacity(range.len());
     let mut num_kv_layers = 0usize;
     let mut num_gdn_layers = 0usize;
     let mut has_qsa_indexer = false;
     let mut qsa_indexer_heads = 4i32;
     let mut qsa_indexer_dim = 128i32;
 
-    for i in 0..model_cfg.num_hidden_layers {
+    for i in range {
         let (input_layernorm, post_attention_layernorm, attn_hc, mlp_hc) = if use_hc {
             (
                 DevicePtr::null(),

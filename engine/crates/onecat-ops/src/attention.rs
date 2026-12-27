@@ -9,8 +9,9 @@ use onecat_sys::ffi::{
     OnecatQkNormRopeKvDesc, OnecatQrClipScaleDesc, OnecatQsaDenseDecodeDesc,
     OnecatQsaFusedPrepDesc, OnecatQsaPreIndexDesc, OnecatQsaScorerDesc, OnecatQsaShardSelectDesc,
     OnecatQsaSparseAttnDesc, OnecatQsaTopkPagesDesc, OnecatRelPagedAttnDesc,
-    OnecatSpecCtxKvWriteDesc, OnecatSpecPagedGqaDesc, OnecatStream, OnecatTieredKvLayerDesc,
-    OnecatTieredKvPackDesc, OnecatTieredKvResolveDesc, OnecatTieredKvWriteDesc,
+    OnecatRopeStepRowsDesc, OnecatSpecCtxKvWriteDesc, OnecatSpecPagedGqaDesc, OnecatStream,
+    OnecatTieredKvLayerDesc, OnecatTieredKvPackDesc, OnecatTieredKvResolveDesc,
+    OnecatTieredKvWriteDesc,
 };
 use onecat_sys::{Session, check, ffi};
 
@@ -18,6 +19,28 @@ use crate::mem::{DeviceMutPtr, DevicePtr};
 
 pub use crate::mla::*;
 pub use onecat_sys::ffi::OnecatDcpTokenSparseMqaDesc;
+
+/// Put every selected page list into logical order in its existing buffer.
+pub fn qsa_order_pages(
+    pages: &onecat_sys::DeviceBuffer,
+    rows: i32,
+    width: i32,
+    stream: OnecatStream,
+) -> Result<()> {
+    anyhow::ensure!(
+        rows > 0 && width == 129 && rows as usize <= pages.len() / (129 * 4),
+        "expected storage for {rows} QSA lists of 129 pages (width {width})"
+    );
+    check(unsafe {
+        ffi::onecat_qsa_order_pages(
+            DeviceMutPtr::from_buf(pages).as_typed_mut_ptr::<i32>(),
+            rows,
+            width,
+            stream,
+        )
+    })?;
+    Ok(())
+}
 
 // ============================================================================
 // RoPE, QK-Norm+KV-Write, and Paged Attention
@@ -64,6 +87,22 @@ pub fn rope_init_fp64_cache_ex(
             stream,
         )
     })?;
+    Ok(())
+}
+
+#[inline]
+pub fn rope_fill_step_rows(desc: &OnecatRopeStepRowsDesc, stream: OnecatStream) -> Result<()> {
+    check(unsafe { ffi::onecat_rope_fill_step_rows(desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn rope_fill_step_dcp(
+    rows: &[OnecatRopeStepRowsDesc; 3],
+    slots: &OnecatDcpSlotMapDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_rope_fill_step_dcp(rows.as_ptr(), slots, stream) })?;
     Ok(())
 }
 
@@ -401,6 +440,16 @@ pub fn attn_dcp_paged_lse(
     stream: OnecatStream,
 ) -> Result<()> {
     check(unsafe { ffi::onecat_attn_dcp_paged_lse(sess.raw(), desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn attn_dcp_paged_lse_tiles(
+    sess: &Session,
+    desc: &OnecatDcpPagedLseDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_attn_dcp_paged_lse_tiles(sess.raw(), desc, stream) })?;
     Ok(())
 }
 

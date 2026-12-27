@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
-// Modified by 1CatAI. Incorporated vLLM portions retain Apache-2.0. See NOTICE.
+// Modified by 1CatAI, and by PLI Labs in 2026. Incorporated vLLM portions retain Apache-2.0. See NOTICE.
 // 1Cat-vLLM 2.0.0 — L2 1-Hop TP4 Full-Mesh Fused HyperConnection (M<=8 & Dispatch, SM70).
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero env lookups. lmem == 0.
 
+#include "runtime/launch_checks.hpp"
 #include "hc_common.cuh"
 
 namespace {
@@ -1178,10 +1179,39 @@ __global__ __launch_bounds__(512, 1) void hc_1hop_ar_combine_only_h2048_m64_kern
 
 }  // namespace
 
+namespace onecat::sm70::hc_detail {
+
+OnecatStatus launch_hcx_1hop_m8(const Hcx1HopArgs& args, int32_t qpn8_mode,
+                                int32_t small_program, cudaStream_t stream) {
+  const bool overlap = hcx_1hop_takes_overlap(small_program, qpn8_mode, args.M);
+  if (overlap || hcx_1hop_takes_small_program(small_program, qpn8_mode, args.M)) {
+    return launch_hcx_1hop_slim(args, qpn8_mode == 1, overlap, stream);
+  }
+  if (qpn8_mode == 1) {
+    hcx_h2048_m8_1hop_w16_kernel<1><<<64u, 512u, 0, stream>>>(args);
+  } else if (qpn8_mode == 3) {
+    hcx_h2048_m8_1hop_w16_kernel<3><<<64u, 512u, 0, stream>>>(args);
+  } else if (qpn8_mode == 4) {
+    hcx_h2048_m8_1hop_w16_kernel<4><<<64u, 512u, 0, stream>>>(args);
+  } else {
+    hcx_h2048_m8_1hop_w16_kernel<0><<<64u, 512u, 0, stream>>>(args);
+  }
+  return onecat::detail::check_cuda(cudaGetLastError(), "launch_hcx_1hop_m8");
+}
+
+}  // namespace onecat::sm70::hc_detail
+
 extern "C" {
 
-OnecatStatus onecat_hc_1hop_ex(const OnecatHc1HopDesc* desc,
-                               OnecatStream stream) {
+// Compile the contract in the same object as the actual dispatch. A failed
+// negative build must never leave a linkable seven-row specialization.
+static_assert(onecat::sm70::hc_detail::hcx_1hop_takes_overlap(2, 1, 8) &&
+              onecat::sm70::hc_detail::hcx_1hop_takes_overlap(2, 3, 8) &&
+              !onecat::sm70::hc_detail::hcx_1hop_takes_overlap(2, 1, 7));
+
+extern "C++" {
+template <bool kCheckOnly>
+static OnecatStatus dispatch_hc(const OnecatHc1HopDesc* desc, OnecatStream stream) {
   if (desc == nullptr) {
     onecat::detail::set_last_error("onecat_hc_1hop_ex: null desc");
     return ONECAT_ERR_INVALID_ARG;
@@ -1201,6 +1231,13 @@ OnecatStatus onecat_hc_1hop_ex(const OnecatHc1HopDesc* desc,
         "onecat_hc_1hop_ex: invalid qpn8_mode (expected 0/1/3/4)");
     return ONECAT_ERR_INVALID_ARG;
   }
+  if (desc->small_program != 0 && desc->small_program != 1 &&
+      !(hidden_size == 2048 && lora_dim == 256 && hc_count == 4 &&
+        onecat::sm70::hc_detail::hcx_1hop_takes_overlap(desc->small_program, qpn8_mode, num_tokens))) {
+    onecat::detail::set_last_error(
+        "onecat_hc_1hop_ex: expected 0/1 or 2 for eight-row H2048 L256 HC4 mode 1/3");
+    return ONECAT_ERR_INVALID_ARG;
+  }
   if (desc->p2p_ll_handle == nullptr || desc->res_in == nullptr ||
       desc->norm_w == nullptr || desc->wd_fp16 == nullptr ||
       desc->inj_w == nullptr || desc->wu_fp16 == nullptr ||
@@ -1217,6 +1254,13 @@ OnecatStatus onecat_hc_1hop_ex(const OnecatHc1HopDesc* desc,
     return ONECAT_ERR_INVALID_ARG;
   }
 
+  if (qpn8_mode == 3 && num_tokens > 64 && hidden_size == 2048 &&
+      lora_dim == 256 && hc_count == 4) {
+    onecat::detail::set_last_error(
+        "onecat_hc_1hop_ex: qpn8_mode==3 requires num_tokens <= 64");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if constexpr (kCheckOnly) return ONECAT_OK;
   HcxTp4LlBufs bufs{};
   OnecatStatus st = onecat_p2p_ll_get_bufs(desc->p2p_ll_handle, &bufs);
   if (st != ONECAT_OK) return st;
@@ -1238,11 +1282,6 @@ OnecatStatus onecat_hc_1hop_ex(const OnecatHc1HopDesc* desc,
         desc, bufs, hidden_size, lora_dim, hc_count, cu_stream);
   }
 
-  if (qpn8_mode == 3 && num_tokens > 64) {
-    onecat::detail::set_last_error(
-        "onecat_hc_1hop_ex: qpn8_mode==3 requires num_tokens <= 64");
-    return ONECAT_ERR_INVALID_ARG;
-  }
 
   const int32_t max_chunk = 64;
   const int32_t p0_stride = (qpn8_mode == 1) ? 1024 : 2048;
@@ -1288,24 +1327,23 @@ OnecatStatus onecat_hc_1hop_ex(const OnecatHc1HopDesc* desc,
     args.oproj_codes = static_cast<const uint4*>(desc->oproj_codes);
     args.oproj_scales = static_cast<const half*>(desc->oproj_scales);
 
-    if (chunk <= 8) {
-      if (qpn8_mode == 1) {
-        hcx_h2048_m8_1hop_w16_kernel<1><<<64u, 512u, 0, cu_stream>>>(args);
-      } else if (qpn8_mode == 3) {
-        hcx_h2048_m8_1hop_w16_kernel<3><<<64u, 512u, 0, cu_stream>>>(args);
-      } else if (qpn8_mode == 4) {
-        hcx_h2048_m8_1hop_w16_kernel<4><<<64u, 512u, 0, cu_stream>>>(args);
-      } else {
-        hcx_h2048_m8_1hop_w16_kernel<0><<<64u, 512u, 0, cu_stream>>>(args);
-      }
-      st = onecat::detail::check_cuda(cudaGetLastError(), "onecat_hc_1hop_ex");
-      if (st != ONECAT_OK) return st;
-    } else {
-      st = launch_hcx_1hop_mbatch(args, chunk, qpn8_mode, cu_stream);
-      if (st != ONECAT_OK) return st;
-    }
+    st = (chunk <= 8)
+             ? onecat::sm70::hc_detail::launch_hcx_1hop_m8(
+                   args, qpn8_mode, desc->small_program, cu_stream)
+             : launch_hcx_1hop_mbatch(args, chunk, qpn8_mode, cu_stream);
+    if (st != ONECAT_OK) return st;
   }
   return ONECAT_OK;
+}
+
+OnecatStatus onecat::preflight::hc(const OnecatHc1HopDesc* desc) {
+  return dispatch_hc<true>(desc, nullptr);
+}
+}  // extern "C++"
+
+OnecatStatus onecat_hc_1hop_ex(const OnecatHc1HopDesc* desc,
+                               OnecatStream stream) {
+  return dispatch_hc<false>(desc, stream);
 }
 
 OnecatStatus onecat_hc_1hop_ar_combine(const OnecatHc1HopDesc* desc,

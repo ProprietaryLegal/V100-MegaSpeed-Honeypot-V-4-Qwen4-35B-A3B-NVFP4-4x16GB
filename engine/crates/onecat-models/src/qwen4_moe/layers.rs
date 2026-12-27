@@ -2,13 +2,14 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Qwen4-MoE target layer loop orchestrator (safe Rust).
 
+use crate::blocks::read_clock::Part;
 use anyhow::Result;
 use onecat_ops::comm as ops_comm;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::norm_hc as ops_hc;
 use onecat_ops::{
-    Comm, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatHc1HopDesc, OnecatRmsNormDesc, OnecatStream,
-    P2pLlHandle, Session,
+    Comm, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatHc1HopDesc, OnecatStream, P2pLlHandle,
+    Session,
 };
 
 use crate::blocks::{LayerCancelPacer, StepCancelContext, require_comm};
@@ -38,16 +39,13 @@ impl Qwen4ExecView<'_> {
         max_kv_len: i32,
         max_blocks_per_seq: i32,
         cancel: Option<StepCancelContext<'_>>,
+        mut passage: Option<&mut super::pp4::Passage>,
         stream: OnecatStream,
     ) -> Result<bool> {
-        // Gate 1-hop TP4 HCX (`p2p_ll`) strictly to decode / speculative verify (`max_q_len <= 8`)
-        // so Main Path prefill (`M <= 512`) matches both larger prefill chunks (`M > 512`) and
-        // `PrefillLane` (`p2p_ll == None`) bit-for-bit at pre-SP layers (RSI-0092).
-        let p2p_ll = if qwen4_allow_hc_1hop_tp4(max_q_len) {
-            p2p_ll
-        } else {
-            None
-        };
+        // Only decode projection selection and 1-hop HC use this tier. Preserve
+        // actual rows everywhere and actual query length in attention and GDN.
+        let projection_tier = self.projection_tier(ptrs, max_q_len);
+        let p2p_ll = p2p_ll.filter(|_| qwen4_allow_hc_1hop_tp4(projection_tier));
         let sh = self.shared;
         let sc = self.scratch;
         let ws_ptr = DeviceMutPtr::from_buf(&sc.d_workspace);
@@ -55,18 +53,17 @@ impl Qwen4ExecView<'_> {
         let softmax_scale = 1.0f32 / (sh.head_dim as f32).sqrt();
         let q_dim_local = sh.local_q_heads * sh.head_dim;
         let mut pacer = LayerCancelPacer::new(cancel, num_tokens);
+        let mapped =
+            self.fill_step_rope(ptrs, layer_start..layer_end, num_seqs, num_tokens, stream)?;
 
-        // 1. Token embedding lookup
         if do_embed {
             self.run_target_embedding(comm, ptrs.token_ids, num_tokens, stream)?;
         }
 
         let num_layers = sh.layers.len();
 
-        // TP4 Sequence-Parallel HyperConnection prefill (general `H % 8 == 0`, `HC = 4`):
-        // after optional Layer-1 PLE finishes on full `d_hyper`, shard the remaining HC
-        // steps across all 4 TP ranks (4x less HBM2 traffic & 4x smaller HC GEMMs,
-        // gathered via host-free <=16 MiB NVLink P2P AllGather into `d_hidden`!).
+        // After optional layer-1 PLE, shard prefill HC across the four ranks
+        // and gather back into d_hidden via NVLink (at most 16 MiB).
         let sp_start_layer = sh.ple.as_ref().map_or(0, |p| p.layer_idx);
         let sp_lt = (num_tokens as usize).div_ceil(4);
         let sp_row_start = sh.rank * sp_lt;
@@ -108,12 +105,15 @@ impl Qwen4ExecView<'_> {
 
         let mut sp_hc_active = false;
         let mut ran_qsa = false;
-        let mut hc_norm_done = false;
-        let mut hc_inj_done = false;
+        let (mut hc_norm_done, mut hc_inj_done) = match passage.as_deref_mut() {
+            Some(p) => p.receive(self, num_tokens, stream)?,
+            None => (false, false),
+        };
         let mut hc_mix_done = false;
         let mut hc_mix_in_tap: Option<usize> = None;
 
         let df_uses_hyper_mean = sh.use_hc && sh.dflash2.as_ref().is_some_and(|df| !df.is_causal);
+        self.trace.end(Part::Embed, stream)?;
         for i in layer_start..layer_end {
             if pacer.before_layer(i - layer_start)? {
                 if let Some(ple_scratch) = self.ple_scratch
@@ -123,6 +123,7 @@ impl Qwen4ExecView<'_> {
                 }
                 return Ok(false);
             }
+            self.trace.end(Part::Gate(i), stream)?;
             // Layer-1 PLE runs BEFORE Layer 1's attn_hyper_connection.mix!
             if let (Some(ple), Some(ple_scratch)) = (sh.ple.as_deref(), self.ple_scratch)
                 && i == ple.layer_idx
@@ -133,7 +134,7 @@ impl Qwen4ExecView<'_> {
                     ple_scratch,
                     num_seqs,
                     num_tokens,
-                    max_q_len,
+                    projection_tier,
                     ptrs.state_slots,
                     ptrs.out_state_slots,
                     ptrs.q_start,
@@ -141,6 +142,7 @@ impl Qwen4ExecView<'_> {
                     ws_bytes,
                     stream,
                 )?;
+                self.trace.end(Part::WordMix, stream)?;
                 hc_norm_done = false;
                 hc_inj_done = false;
                 hc_mix_done = false;
@@ -249,9 +251,16 @@ impl Qwen4ExecView<'_> {
                 // Tap causal DFlash2 aux hidden state (`block_input` mode at layers [20,24,28,32,36]):
                 // When Layer i-1's 1-hop HCX already wrote directly into `d_aux_taps[tap_idx]`,
                 // read `attn_in_ptr` straight from `d_aux_taps[tap_idx]` (ZERO D2D memcpy!).
+                let input_layer = match passage.as_deref_mut() {
+                    Some(p) => p.causal_input(i, attn_in_ptr, num_tokens, stream)?,
+                    None => i,
+                };
                 if !df_uses_hyper_mean
                     && let (Some(df), Some(taps)) = (sh.dflash2.as_deref(), self.df_aux_taps)
-                    && let Some(tap_idx) = df.target_layer_ids.iter().position(|&lid| lid == i)
+                    && let Some(tap_idx) = df
+                        .target_layer_ids
+                        .iter()
+                        .position(|&lid| lid == input_layer)
                     && let Some(tap_buf) = taps.get(tap_idx)
                 {
                     if tap_direct == Some(tap_idx) {
@@ -263,6 +272,7 @@ impl Qwen4ExecView<'_> {
                             (num_tokens as usize) * (sh.hidden_size as usize) * 2,
                             stream,
                         )?;
+                        self.trace.end(Part::Tap, stream)?;
                     }
                 }
             }
@@ -306,6 +316,7 @@ impl Qwen4ExecView<'_> {
                         attn_in_ptr,
                         attn_out_dst,
                         ptrs,
+                        mapped,
                         num_seqs,
                         num_tokens,
                         max_q_len,
@@ -457,13 +468,14 @@ impl Qwen4ExecView<'_> {
                 next_after_mlp_hc,
                 next_tap_idx,
                 next_blk_dst,
+                passage.as_deref_mut(),
                 sp_hc_active,
                 sp_hc_graph_safe,
                 sp_row_start,
                 sp_my_rows,
                 sp_lt,
                 num_tokens,
-                max_q_len,
+                projection_tier,
                 ws_ptr,
                 ws_bytes,
                 stream,
@@ -483,6 +495,7 @@ impl Qwen4ExecView<'_> {
             return Ok(false);
         }
 
+        self.trace.end(Part::Gate(layer_end), stream)?;
         // Final hyper_connection_mixer: [T, HC*H] -> [T, H] in d_hidden!
         if do_final_hc && sh.use_hc && !hc_mix_done {
             let fhc = sh
@@ -538,73 +551,6 @@ impl Qwen4ExecView<'_> {
             self.tiered_join_write_behind(stream)?;
         }
         Ok(true)
-    }
-
-    fn run_target_embedding(
-        &self,
-        comm: Option<&Comm>,
-        token_ids_ptr: DevicePtr,
-        num_tokens: i32,
-        stream: OnecatStream,
-    ) -> Result<()> {
-        let sh = self.shared;
-        let sc = self.scratch;
-        if sh.use_hc {
-            sh.vocab_embed.lookup_with_scratch(
-                comm,
-                token_ids_ptr,
-                DeviceMutPtr::from_buf(&sc.d_hidden),
-                self.d_embed_local_ids,
-                num_tokens,
-                stream,
-            )?;
-            if let Some(vision) = self.vision {
-                vision.scatter_if_pending(
-                    DeviceMutPtr::from_buf(&sc.d_hidden),
-                    num_tokens,
-                    stream,
-                )?;
-            }
-            // Expand [T, H] -> [T, hc_count * H] (general `embed.repeat(1, hc_count)`)
-            self.expand_single_to_hyper(
-                DevicePtr::from_buf(&sc.d_hidden),
-                DeviceMutPtr::from_buf(&sc.d_hyper),
-                DeviceMutPtr::from_buf(&sc.d_hc_normed),
-                num_tokens,
-                sh.hc_count,
-                stream,
-            )?;
-        } else {
-            sh.vocab_embed.lookup_with_scratch(
-                comm,
-                token_ids_ptr,
-                DeviceMutPtr::from_buf(&sc.d_residual),
-                self.d_embed_local_ids,
-                num_tokens,
-                stream,
-            )?;
-            if let Some(vision) = self.vision {
-                vision.scatter_if_pending(
-                    DeviceMutPtr::from_buf(&sc.d_residual),
-                    num_tokens,
-                    stream,
-                )?;
-            }
-            ops_hc::rms_norm_fp16(
-                &OnecatRmsNormDesc {
-                    input: sc.d_residual.as_ptr(),
-                    weight: sh.layers[0].input_layernorm.as_ptr(),
-                    output: sc.d_hidden.as_mut_ptr(),
-                    num_tokens,
-                    hidden_size: sh.hidden_size,
-                    eps: sh.rms_eps,
-                    gemma_style: sh.gemma_rms_norm,
-                    ..Default::default()
-                },
-                stream,
-            )?;
-        }
-        Ok(())
     }
 }
 
@@ -687,6 +633,7 @@ impl Qwen4MoeRank {
                 max_kv_len,
                 max_blocks_per_seq,
                 None,
+                None,
                 stream,
             )?;
         Ok(())
@@ -752,48 +699,11 @@ impl Qwen4MoeRank {
     }
 }
 
-/// Minimum row count owned by any rank in TP=4 SP-HC sharding (owned by rank 3).
-/// Used for collective eligibility checks so all 4 ranks always enter or skip SP-HC together.
-#[inline]
-pub(super) fn tp4_sp_hc_min_rows(num_tokens: usize) -> usize {
-    let sp_lt = num_tokens.div_ceil(4);
-    num_tokens.saturating_sub(3 * sp_lt)
-}
-
-/// Rank-invariant TP=4 SP-HC geometry and scratch-buffer bounds check (shared by Qwen4-35B
-/// `H=2048, LORA=256`, Flash-Next 48L `H=2560, LORA=320`, and standalone HC-MTP models).
-#[inline]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn tp4_sp_hc_dims_eligible(
-    hidden_size: i32,
-    hc_count: i32,
-    hc_lowrank: i32,
-    hyper_dim: i32,
-    mtp_needs_hyper: bool,
-    num_tokens: i32,
-    max_step_tokens: usize,
-    (d_hidden_bytes, d_hyper_bytes, d_hc_gate_logits_bytes): (usize, usize, usize),
-) -> bool {
-    if hidden_size <= 0
-        || (hidden_size % 8) != 0
-        || hc_count != 4
-        || hc_lowrank <= 0
-        || hc_count.checked_mul(hidden_size) != Some(hyper_dim)
-        || num_tokens < 128
-    {
-        return false;
-    }
-    let nt = num_tokens as usize;
-    let sp_lt = nt.div_ceil(4);
-    let h_bytes = (hidden_size as usize) * 2;
-    let hyper_bytes = (hyper_dim as usize) * 2;
-    4 * sp_lt <= max_step_tokens
-        && sp_lt * h_bytes <= 16 * 1024 * 1024
-        && 4 * sp_lt * h_bytes <= d_hidden_bytes
-        && sp_lt * hyper_bytes <= d_hc_gate_logits_bytes
-        && (!mtp_needs_hyper || 4 * sp_lt * hyper_bytes <= d_hyper_bytes)
-        && tp4_sp_hc_min_rows(nt) >= 32
-}
+#[path = "layers_sp.rs"]
+mod sp;
+use sp::tp4_sp_hc_dims_eligible;
+#[cfg(test)]
+use sp::tp4_sp_hc_min_rows;
 
 #[cfg(test)]
 #[path = "layers_tests.rs"]

@@ -36,6 +36,8 @@ pub(crate) mod pack_qwen4_moe_3d;
 pub(crate) mod pack_qwen4_moe_write;
 #[path = "pack_qwen4_mtp.rs"]
 pub(crate) mod pack_qwen4_mtp;
+#[path = "pack_qwen4_pp.rs"]
+pub(crate) mod pp;
 
 use self::pack_qwen4_mtp::{
     MtpPackSource, emit_mtp_replicated, is_dflash2_checkpoint, resolve_mtp_source,
@@ -215,6 +217,7 @@ pub fn pack_qwen4_to_onecw_with_options(
         mtp_src.as_ref(),
         out_dir,
         shard_embed,
+        0..spec.num_layers,
     )?;
     if store.has("model.visual.patch_embed.proj.weight")
         || store.has("visual.patch_embed.proj.weight")
@@ -245,6 +248,7 @@ pub fn pack_qwen4_to_onecw_with_options(
         dflash.as_ref(),
         mtp_src.as_ref(),
         tp,
+        0..spec.num_layers,
     )?;
 
     let stats: Vec<OnecwWriteStats> = std::thread::scope(|s| -> Result<Vec<OnecwWriteStats>> {
@@ -637,9 +641,11 @@ fn emit_replicated_phase(
     mtp_src: Option<&MtpPackSource>,
     out_dir: &Path,
     shard_embed: bool,
+    layers: std::ops::Range<usize>,
 ) -> Result<()> {
     let p = &spec.prefix;
-    if !shard_embed {
+    let last = layers.end == spec.num_layers;
+    if !shard_embed && (layers.start == 0 || last) {
         emit_rep_fp16(
             writers,
             store,
@@ -648,7 +654,7 @@ fn emit_replicated_phase(
         )?;
     }
 
-    if spec.use_hc {
+    if last && spec.use_hc {
         for sub in [
             "hc_norm.weight",
             "input_mix_weight_down.weight",
@@ -661,15 +667,15 @@ fn emit_replicated_phase(
                 &format!("hyper_connection_mixer.{sub}"),
             )?;
         }
-    } else {
+    } else if last {
         emit_rep_fp16(writers, store, &format!("{p}.norm.weight"), "norm.weight")?;
     }
 
     run_ordered_pipeline(
-        spec.num_layers,
+        layers.len(),
         4,
         packer_threads().min(4),
-        |i| prepare_replicated_layer(store, spec, i),
+        |i| prepare_replicated_layer(store, spec, layers.start + i),
         |_i, tensors| {
             for t in tensors {
                 emit_rep_raw(writers, &t.canon, &t.bytes, "fp16", t.shape)?;
@@ -712,6 +718,10 @@ pub(crate) fn opt_u(v: &Value, key: &str) -> Option<usize> {
 #[cfg(test)]
 #[path = "pack_qwen4_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "pack_qwen4_pp_tests.rs"]
+mod pp_tests;
 
 #[cfg(test)]
 #[path = "pack_qwen4_extra_tests.rs"]

@@ -106,6 +106,21 @@ OnecatStatus onecat_graph_begin_capture(OnecatGraphCache cache,
                                         OnecatStream stream);
 OnecatStatus onecat_graph_end_capture(OnecatGraphCache cache,
                                       uint64_t bucket_key, OnecatStream stream);
+// Keep the original and a second executable of the same linear graph with
+// timing events on its edges. Read once after an existing downstream fence.
+// Labels are optional and borrowed until the bucket is replaced or destroyed.
+OnecatStatus onecat_graph_end_capture_timed(OnecatGraphCache cache,
+                                            uint64_t bucket_key,
+                                            OnecatStream stream);
+// TP1 model timing only. Requires a 96 MiB reservation on the device.
+OnecatStatus onecat_graph_end_capture_timed_solo(OnecatGraphCache cache,
+                                                 uint64_t bucket_key,
+                                                 OnecatStream stream);
+OnecatStatus onecat_graph_launch_timed(OnecatGraphCache cache,
+                                       uint64_t bucket_key, OnecatStream stream);
+OnecatStatus onecat_graph_read_times(OnecatGraphCache cache, uint64_t bucket_key,
+                                     float* times_us, const char** labels,
+                                     size_t capacity, size_t* count);
 bool onecat_graph_has(OnecatGraphCache cache, uint64_t bucket_key);
 OnecatStatus onecat_graph_launch(OnecatGraphCache cache, uint64_t bucket_key,
                                  OnecatStream stream);

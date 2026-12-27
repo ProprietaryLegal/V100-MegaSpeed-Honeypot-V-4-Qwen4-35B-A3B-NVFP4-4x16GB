@@ -14,6 +14,9 @@ fn exact_qwen4_budget_credits_dcp_and_decoupled_gdn_directly_into_kv_blocks() {
         total_vram_bytes: 32 * gib,
         nvlink_full_mesh: true,
         arena_bytes: 10_500 * 1024 * 1024,
+        clock_reserve: 0,
+        link_bytes: 0,
+        hc_in_place: false,
         tp_size: 4,
         dcp_size: 1,
         vocab_size: 248_320,
@@ -40,10 +43,12 @@ fn exact_qwen4_budget_credits_dcp_and_decoupled_gdn_directly_into_kv_blocks() {
         prefix_ratio: onecat_plan::DEFAULT_PREFIX_STATE_VRAM_RATIO,
         max_step_tokens: 4096,
         max_batch: 16,
+        copy_wide: false,
         spec_steps: 4,
         spec_rbuf_nmax: 16,
         df_kv_per_block: 0,
         has_dflash2: false,
+        has_dflash2_selector: false,
         mtp_kv_layers: 1,
         min_prepack_workspace_bytes: 0,
         prefill_lane_reserve_bytes: 0,
@@ -78,6 +83,9 @@ fn flash_next_nvfp4_prepack_workspace_and_dynamic_gdn_prefix_decoupled_from_pref
             total_vram_bytes: 32 * gib,
             nvlink_full_mesh: true,
             arena_bytes: 13_500 * mib,
+            clock_reserve: 0,
+            link_bytes: 0,
+            hc_in_place: false,
             tp_size: 4,
             dcp_size: 2,
             vocab_size: 248_320,
@@ -104,10 +112,12 @@ fn flash_next_nvfp4_prepack_workspace_and_dynamic_gdn_prefix_decoupled_from_pref
             prefix_ratio: onecat_plan::DEFAULT_PREFIX_STATE_VRAM_RATIO,
             max_step_tokens: prefill_chunk,
             max_batch: 32,
+            copy_wide: false,
             spec_steps: 4,
             spec_rbuf_nmax: 32,
             df_kv_per_block: 0,
             has_dflash2: false,
+            has_dflash2_selector: false,
             mtp_kv_layers: 1,
             min_prepack_workspace_bytes: need_ws,
             prefill_lane_reserve_bytes: 0,
@@ -139,6 +149,9 @@ fn flash_next_nvfp4_prepack_workspace_and_dynamic_gdn_prefix_decoupled_from_pref
         total_vram_bytes: 16 * gib,
         nvlink_full_mesh: true,
         arena_bytes: 10_500 * mib,
+        clock_reserve: 0,
+        link_bytes: 0,
+        hc_in_place: false,
         tp_size: 4,
         dcp_size: 2,
         vocab_size: 248_320,
@@ -165,10 +178,12 @@ fn flash_next_nvfp4_prepack_workspace_and_dynamic_gdn_prefix_decoupled_from_pref
         prefix_ratio: onecat_plan::DEFAULT_PREFIX_STATE_VRAM_RATIO,
         max_step_tokens: 512,
         max_batch: 16,
+        copy_wide: false,
         spec_steps: 4,
         spec_rbuf_nmax: 16,
         df_kv_per_block: 0,
         has_dflash2: false,
+        has_dflash2_selector: false,
         mtp_kv_layers: 1,
         min_prepack_workspace_bytes: 128 * mib,
         prefill_lane_reserve_bytes: 0,
@@ -188,6 +203,9 @@ fn qwen4_prefill_lane_vram_reserve_reduces_kv_blocks_without_underflow() {
         total_vram_bytes: 32 * gib,
         nvlink_full_mesh: true,
         arena_bytes: 10_500 * mib,
+        clock_reserve: 0,
+        link_bytes: 0,
+        hc_in_place: false,
         tp_size: 4,
         dcp_size: 2,
         vocab_size: 248_320,
@@ -214,16 +232,35 @@ fn qwen4_prefill_lane_vram_reserve_reduces_kv_blocks_without_underflow() {
         prefix_ratio: onecat_plan::DEFAULT_PREFIX_STATE_VRAM_RATIO,
         max_step_tokens: 2048,
         max_batch: 16,
+        copy_wide: false,
         spec_steps: 7,
         spec_rbuf_nmax: 16,
         df_kv_per_block: 40 * 1024,
         has_dflash2: true,
+        has_dflash2_selector: false,
         mtp_kv_layers: 0,
         min_prepack_workspace_bytes: 0,
         prefill_lane_reserve_bytes: 0,
         min_kv_tokens_for_ctx: 0,
     };
     let disabled = compute_qwen4_kv_budget(&disabled_args);
+    let timed = compute_qwen4_kv_budget(&Qwen4KvBudgetArgs {
+        clock_reserve: onecat_plan::switches::clock_reserve_bytes(true, 4),
+        ..disabled_args
+    });
+    assert_eq!(disabled.avail_kv_bytes - timed.avail_kv_bytes, 64 * mib);
+    // Two resident TP1 tails. At least 13 nodes per layer even with no
+    // extra attention work, plus one endpoint per graph and outer events.
+    let solo = onecat_plan::switches::clock_reserve_bytes(true, 1);
+    assert!(solo >= (2 * (39 * 13 + 1) + 26) * 65536);
+    let timed_solo = compute_qwen4_kv_budget(&Qwen4KvBudgetArgs {
+        clock_reserve: solo,
+        ..disabled_args
+    });
+    assert_eq!(
+        disabled.avail_kv_bytes - timed_solo.avail_kv_bytes,
+        96 * mib
+    );
 
     let reserve = 384 * mib;
     let enabled_args = Qwen4KvBudgetArgs {
@@ -239,6 +276,17 @@ fn qwen4_prefill_lane_vram_reserve_reduces_kv_blocks_without_underflow() {
     assert_eq!(
         disabled.avail_kv_bytes - enabled.avail_kv_bytes,
         reserve + extra_gdn
+    );
+
+    // A pack with a candidate selector never makes the INT8 head: 62,080 rows of 2,048 bytes and
+    // 16 FP16 scales go to the KV cache.
+    let selector = compute_qwen4_kv_budget(&Qwen4KvBudgetArgs {
+        has_dflash2_selector: true,
+        ..disabled_args
+    });
+    assert_eq!(
+        selector.avail_kv_bytes - disabled.avail_kv_bytes,
+        62_080 * (2_048 + 16 * 2)
     );
 
     // Oversized reserve saturates cleanly to 0 blocks (zero underflow panic).
@@ -281,6 +329,9 @@ fn flash_next_df7_32gb_c4_int8_fits_4x128k_and_c1_fp16_fits_262k() {
         total_vram_bytes: 32 * 1024 * mib,
         nvlink_full_mesh: true,
         arena_bytes: 21_782 * mib,
+        clock_reserve: 0,
+        link_bytes: 0,
+        hc_in_place: false,
         tp_size: 4,
         dcp_size: 2,
         vocab_size: 248_320,
@@ -307,10 +358,12 @@ fn flash_next_df7_32gb_c4_int8_fits_4x128k_and_c1_fp16_fits_262k() {
         prefix_ratio: onecat_plan::DEFAULT_PREFIX_STATE_VRAM_RATIO,
         max_step_tokens: 4096,
         max_batch: 4,
+        copy_wide: false,
         spec_steps: 7,
         spec_rbuf_nmax: 4,
         df_kv_per_block: 5 * 2 * (16 * 2 * 128 + 16 * 2 * 4),
         has_dflash2: true,
+        has_dflash2_selector: false,
         mtp_kv_layers: 0,
         min_prepack_workspace_bytes: 225 * mib,
         prefill_lane_reserve_bytes: 1270 * mib,
@@ -352,6 +405,9 @@ fn issue_1930_tp4_16gb_pcie_skips_hc_m8_and_budgets_kv_cleanly() {
         total_vram_bytes: 16 * gib,
         nvlink_full_mesh: false,
         arena_bytes: 7311 * mib,
+        clock_reserve: 0,
+        link_bytes: 0,
+        hc_in_place: false,
         tp_size: 4,
         dcp_size: 2,
         vocab_size: 248_320,
@@ -378,10 +434,12 @@ fn issue_1930_tp4_16gb_pcie_skips_hc_m8_and_budgets_kv_cleanly() {
         prefix_ratio: onecat_plan::DEFAULT_PREFIX_STATE_VRAM_RATIO,
         max_step_tokens: 2048,
         max_batch: 8,
+        copy_wide: false,
         spec_steps: 4,
         spec_rbuf_nmax: 8,
         df_kv_per_block: 0,
         has_dflash2: false,
+        has_dflash2_selector: false,
         mtp_kv_layers: 1,
         min_prepack_workspace_bytes: 64 * mib,
         prefill_lane_reserve_bytes: 0,
@@ -399,6 +457,9 @@ fn issue_1930_tp4_16gb_pcie_skips_hc_m8_and_budgets_kv_cleanly() {
         total_vram_bytes: 32 * gib,
         nvlink_full_mesh: false,
         arena_bytes: 7311 * mib,
+        clock_reserve: 0,
+        link_bytes: 0,
+        hc_in_place: false,
         tp_size: 4,
         dcp_size: 2,
         vocab_size: 248_320,
@@ -425,10 +486,12 @@ fn issue_1930_tp4_16gb_pcie_skips_hc_m8_and_budgets_kv_cleanly() {
         prefix_ratio: onecat_plan::DEFAULT_PREFIX_STATE_VRAM_RATIO,
         max_step_tokens: 2048,
         max_batch: 8,
+        copy_wide: false,
         spec_steps: 4,
         spec_rbuf_nmax: 8,
         df_kv_per_block: 0,
         has_dflash2: false,
+        has_dflash2_selector: false,
         mtp_kv_layers: 1,
         min_prepack_workspace_bytes: 64 * mib,
         prefill_lane_reserve_bytes: 0,
@@ -449,6 +512,9 @@ fn issue_1951_16gb_nvlink_reserves_post_kv_m8_and_runtime_safety_margin() {
         total_vram_bytes: total_16gb_ecc,
         nvlink_full_mesh: true,
         arena_bytes: arena,
+        clock_reserve: 0,
+        link_bytes: 0,
+        hc_in_place: false,
         tp_size: 4,
         dcp_size: 2,
         vocab_size: 248_320,
@@ -475,10 +541,12 @@ fn issue_1951_16gb_nvlink_reserves_post_kv_m8_and_runtime_safety_margin() {
         prefix_ratio: onecat_plan::DEFAULT_PREFIX_STATE_VRAM_RATIO,
         max_step_tokens: 2048,
         max_batch: 4,
+        copy_wide: false,
         spec_steps: 4,
         spec_rbuf_nmax: 4,
         df_kv_per_block: 0,
         has_dflash2: false,
+        has_dflash2_selector: false,
         mtp_kv_layers: 1,
         min_prepack_workspace_bytes: 64 * mib,
         prefill_lane_reserve_bytes: 710 * mib,

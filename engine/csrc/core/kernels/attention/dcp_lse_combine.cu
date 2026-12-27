@@ -4,6 +4,7 @@
 // KV Slot Mapper & Numerically Exact Log-Sum-Exp (LSE) Cross-Shard Reduction Kernel.
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero env lookups. lmem == 0B.
 
+#include "runtime/launch_checks.hpp"
 #include "kernels/attention/paged_attn_core.cuh"
 
 namespace {
@@ -309,8 +310,9 @@ __global__ __launch_bounds__(kWarpsPerCta * 32, 4) void dcp_lse_combine_n_kernel
 
 extern "C" {
 
-OnecatStatus onecat_attn_dcp_map_slots(const OnecatDcpSlotMapDesc* desc,
-                                       OnecatStream stream) {
+extern "C++" {
+template <bool kCheckOnly>
+static OnecatStatus dispatch_slots(const OnecatDcpSlotMapDesc* desc, OnecatStream stream) {
   if (desc == nullptr || desc->virtual_slots == nullptr ||
       desc->phys_slots == nullptr) {
     onecat::detail::set_last_error(
@@ -327,6 +329,7 @@ OnecatStatus onecat_attn_dcp_map_slots(const OnecatDcpSlotMapDesc* desc,
         "onecat_attn_dcp_map_slots: invalid block_size/dcp_size/dcp_rank");
     return ONECAT_ERR_INVALID_ARG;
   }
+  if constexpr (kCheckOnly) return ONECAT_OK;
   onecat::detail::ScopedDevice dev_guard(
       onecat::detail::unwrap_stream_device(stream));
   if (dev_guard.err != cudaSuccess) {
@@ -345,8 +348,20 @@ OnecatStatus onecat_attn_dcp_map_slots(const OnecatDcpSlotMapDesc* desc,
   return check_kernel_launch("onecat_attn_dcp_map_slots");
 }
 
-OnecatStatus onecat_attn_dcp_lse_combine(const OnecatDcpLseCombineDesc* desc,
-                                         OnecatStream stream) {
+OnecatStatus onecat::preflight::slots(const OnecatDcpSlotMapDesc* desc) {
+  return dispatch_slots<true>(desc, nullptr);
+}
+}  // extern "C++"
+
+OnecatStatus onecat_attn_dcp_map_slots(const OnecatDcpSlotMapDesc* desc,
+                                       OnecatStream stream) {
+  return dispatch_slots<false>(desc, stream);
+}
+
+extern "C++" {
+template <bool kCheckOnly>
+static OnecatStatus dispatch_combine(const OnecatDcpLseCombineDesc* desc,
+    OnecatStream stream) {
   if (desc == nullptr || desc->out_partials == nullptr ||
       desc->lse_partials == nullptr || desc->output == nullptr) {
     onecat::detail::set_last_error(
@@ -362,6 +377,7 @@ OnecatStatus onecat_attn_dcp_lse_combine(const OnecatDcpLseCombineDesc* desc,
     return ONECAT_ERR_INVALID_ARG;
   }
 
+  if constexpr (kCheckOnly) return ONECAT_OK;
   onecat::detail::ScopedDevice dev_guard(
       onecat::detail::unwrap_stream_device(stream));
   if (dev_guard.err != cudaSuccess) {
@@ -492,6 +508,16 @@ OnecatStatus onecat_attn_dcp_lse_combine(const OnecatDcpLseCombineDesc* desc,
     }
   }
   return check_kernel_launch("onecat_attn_dcp_lse_combine(N-shard)");
+}
+
+OnecatStatus onecat::preflight::combine(const OnecatDcpLseCombineDesc* desc) {
+  return dispatch_combine<true>(desc, nullptr);
+}
+}  // extern "C++"
+
+OnecatStatus onecat_attn_dcp_lse_combine(const OnecatDcpLseCombineDesc* desc,
+                                         OnecatStream stream) {
+  return dispatch_combine<false>(desc, stream);
 }
 
 }  // extern "C"

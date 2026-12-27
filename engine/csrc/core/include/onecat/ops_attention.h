@@ -32,6 +32,25 @@ OnecatStatus onecat_rope_init_fp64_cache_ex(
     double rope_theta, double yarn_factor, int32_t yarn_original_max_position,
     OnecatStream stream);
 
+// The rows of one step instead of a table over the whole context: row t of
+// `rows` holds the bits that onecat_rope_init_fp64_cache_ex writes to row
+// max(positions[t] + position_offset, 0) of a table with the same max_position,
+// theta and YaRN values.
+typedef struct OnecatRopeStepRowsDesc {
+  void* rows;                // [num_rows, rotary_dim] FP32 (cos then sin)
+  const int32_t* positions;  // [num_rows]
+  int32_t num_rows;
+  int32_t position_offset;
+  int32_t max_position;
+  int32_t rotary_dim;
+  double rope_theta;
+  double yarn_factor;
+  int32_t yarn_original_max_position;
+} OnecatRopeStepRowsDesc;
+
+OnecatStatus onecat_rope_fill_step_rows(const OnecatRopeStepRowsDesc* desc,
+                                        OnecatStream stream);
+
 typedef struct OnecatQkNormRopeKvDesc {
   void* q;  // [num_tokens, num_q_heads, head_dim] FP16 (in-place norm+rope)
   void* k;  // [num_tokens, num_kv_heads, head_dim] FP16
@@ -230,6 +249,12 @@ typedef struct OnecatQsaPreIndexDesc {
   int32_t idx_codec;
   int32_t idx_shard_rank;
   int32_t idx_shard_count;
+  // Rotary rows of this step, [num_tokens, 64] FP32. Row t of idx_q_rope is the
+  // table's row of positions[t], row t of idx_k_rope that of positions[t] - 3
+  // (the first position of a full group of four). Both or neither; NULL: the
+  // rows are looked up in cos_sin_cache.
+  const void* idx_q_rope;
+  const void* idx_k_rope;
 } OnecatQsaPreIndexDesc;
 
 OnecatStatus onecat_attn_qsa_pre_index_fp16(
@@ -368,6 +393,9 @@ typedef struct OnecatQsaFusedPrepDesc {
   // behind a picture. Only Q and K turn by them; KV slots, index pages and the
   // index's own rotation keep `positions`. NULL: `positions`.
   const int32_t* rope_positions;
+  // Rotary rows of this step for the index, as in OnecatQsaPreIndexDesc.
+  const void* idx_q_rope;
+  const void* idx_k_rope;
 } OnecatQsaFusedPrepDesc;
 
 OnecatStatus onecat_qsa_qk_norm_rope_kv_write_and_pre_index_fp16(

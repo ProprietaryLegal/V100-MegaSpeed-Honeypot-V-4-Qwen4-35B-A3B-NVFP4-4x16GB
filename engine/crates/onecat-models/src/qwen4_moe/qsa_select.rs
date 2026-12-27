@@ -51,6 +51,39 @@ impl Qwen4Shared {
 }
 
 impl Qwen4ExecView<'_> {
+    pub(super) fn order_selected_pages(
+        &self,
+        layer: usize,
+        rows: i32,
+        pages: i32,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        if self.shared.pp4_page_order.active(pages) {
+            let lists = &self.scratch.d_topk_pages;
+            // Only the unsplit proof can have both PP ordering and a single
+            // stage. Observe layer 3 once per full first chunk. Never sync
+            // a serving stream or add a device allocation for this check.
+            let observe = self.shared._arena.header.pp_size == 1
+                && layer == 0
+                && rows == 4096
+                && pages == 256;
+            let capture = || {
+                onecat_ops::mem::read_device_vec::<i32>(
+                    DevicePtr::from_buf_offset(lists, 2064 * 129 * 4),
+                    (4096 - 2064) * 129,
+                    stream,
+                )
+            };
+            let before = observe.then(capture).transpose()?;
+            ops_attn::qsa_order_pages(lists, rows, self.shared.qsa_topk_num_pages, stream)?;
+            if let Some(raw) = before {
+                let changed = check_page_order(&raw, &capture()?, 2064)?;
+                println!("PP4_ORDER layer=3 first=2064 checked=2032 reordered={changed} lost=0");
+            }
+        }
+        Ok(())
+    }
+
     /// Selects pages for all rows of `scorer_desc`. Rows of sequences up to
     /// `gate_budget` tokens are left to the dense path, as on the full index.
     #[allow(clippy::too_many_arguments)]
@@ -124,4 +157,47 @@ impl Qwen4ExecView<'_> {
         }
         Ok(())
     }
+}
+
+fn check_page_order(raw: &[i32], after: &[i32], start: usize) -> Result<usize> {
+    ensure!(
+        !raw.is_empty() && raw.len().is_multiple_of(129) && raw.len() == after.len(),
+        "INCONCLUSIVE: missing QSA page lists"
+    );
+    let mut changed = 0;
+    for (i, (a, b)) in raw
+        .chunks_exact(129)
+        .zip(after.chunks_exact(129))
+        .enumerate()
+    {
+        let row = start + i;
+        let mut expected = [0; 129];
+        expected.copy_from_slice(a);
+        expected.sort_unstable();
+        ensure!(
+            b == expected
+                && b[0] >= 0
+                && b[128] == (row / 16) as i32
+                && b.windows(2).all(|p| p[0] < p[1]),
+            "invalid QSA permutation at row {row}"
+        );
+        changed += usize::from(a != b);
+    }
+    Ok(changed)
+}
+
+#[cfg(test)]
+#[test]
+fn pp4_order_witness_rejects_page_loss_or_inversion() -> Result<()> {
+    // 130 causal pages. Keep 0..127 and the tail, with the tail emitted first.
+    let actual = (0..128).chain([129]).collect::<Vec<i32>>();
+    let mut raw = actual.clone();
+    raw.rotate_right(1);
+    assert_eq!(check_page_order(&raw, &actual, 2064)?, 1);
+    assert!(check_page_order(&raw, &raw, 2064).is_err());
+    let mut lost = actual.clone();
+    lost[127] = 128;
+    assert!(check_page_order(&raw, &lost, 2064).is_err());
+    assert!(check_page_order(&raw, &actual, 2048).is_err());
+    Ok(())
 }

@@ -1677,6 +1677,19 @@ impl Default for OnecatConcat5WayDesc {
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
+pub struct OnecatHcMixInPlaceDesc {
+    pub x_normed: *const c_void,
+    pub w_down: *const c_void,
+    pub w_inj: *const c_void,
+    pub w_up: *const c_void,
+    pub out_lora: *mut c_void,
+    pub out_inj: *mut c_void,
+    pub out_hidden: *mut c_void,
+    pub num_tokens: i32,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
 pub struct OnecatHcPack1HopDesc {
     pub w_down: *const c_void,
     pub w_inj: *const c_void,
@@ -1733,6 +1746,8 @@ pub struct OnecatHc1HopDesc {
     pub per_branch_norm: bool,
     pub prepushed: bool,
     pub eps: f32,
+    /// 0 original, 1 SLIM, 2 eight-row TP4 HC with overlapped normalization.
+    pub small_program: i32,
 }
 
 impl Default for OnecatHc1HopDesc {
@@ -1759,6 +1774,7 @@ impl Default for OnecatHc1HopDesc {
             per_branch_norm: false,
             prepushed: false,
             eps: 0.0,
+            small_program: 0,
         }
     }
 }
@@ -2147,6 +2163,20 @@ impl Default for OnecatHcPeerUpMixDesc {
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
+pub struct OnecatRopeStepRowsDesc {
+    pub rows: *mut c_void,
+    pub positions: *const i32,
+    pub num_rows: i32,
+    pub position_offset: i32,
+    pub max_position: i32,
+    pub rotary_dim: i32,
+    pub rope_theta: f64,
+    pub yarn_factor: f64,
+    pub yarn_original_max_position: i32,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
 pub struct OnecatQkNormRopeKvDesc {
     pub q: *mut c_void,
     pub k: *mut c_void,
@@ -2450,6 +2480,10 @@ pub struct OnecatQsaPreIndexDesc {
     pub idx_codec: i32,
     pub idx_shard_rank: i32,
     pub idx_shard_count: i32,
+    /// Rotary rows of this step for the index queries, `[num_tokens, 64]` FP32 (null: `cos_sin_cache`).
+    pub idx_q_rope: *const c_void,
+    /// The same for the compressed keys: the rows of `positions[t] - 3`.
+    pub idx_k_rope: *const c_void,
 }
 
 impl Default for OnecatQsaPreIndexDesc {
@@ -2480,6 +2514,8 @@ impl Default for OnecatQsaPreIndexDesc {
             idx_codec: 0,
             idx_shard_rank: 0,
             idx_shard_count: 0,
+            idx_q_rope: std::ptr::null(),
+            idx_k_rope: std::ptr::null(),
         }
     }
 }
@@ -2657,6 +2693,10 @@ pub struct OnecatQsaFusedPrepDesc {
     pub idx_shard_count: i32,
     /// Places in the rotary tables, where a picture makes them differ from `positions` (null: the same).
     pub rope_positions: *const i32,
+    /// Rotary rows of this step for the index queries, `[num_tokens, 64]` FP32 (null: `cos_sin_cache`).
+    pub idx_q_rope: *const c_void,
+    /// The same for the compressed keys: the rows of `positions[t] - 3`.
+    pub idx_k_rope: *const c_void,
 }
 
 impl Default for OnecatQsaFusedPrepDesc {
@@ -2696,6 +2736,8 @@ impl Default for OnecatQsaFusedPrepDesc {
             idx_shard_rank: 0,
             idx_shard_count: 0,
             rope_positions: std::ptr::null(),
+            idx_q_rope: std::ptr::null(),
+            idx_k_rope: std::ptr::null(),
         }
     }
 }
@@ -3786,6 +3828,7 @@ pub struct OnecatMoeSkinnyNvfp4W13Desc {
     pub top_k: i32,
     pub swiglu_limit: f32,
     pub vec4_interleaved: bool,
+    pub small_program: i32,
 }
 
 impl Default for OnecatMoeSkinnyNvfp4W13Desc {
@@ -3807,6 +3850,7 @@ impl Default for OnecatMoeSkinnyNvfp4W13Desc {
             top_k: 0,
             swiglu_limit: 0.0,
             vec4_interleaved: false,
+            small_program: 0,
         }
     }
 }
@@ -4154,6 +4198,7 @@ pub struct OnecatGdnVerify3In1Desc {
     pub rms_eps: f32,
     pub dt_bias_fp32: bool,
     pub gemma_norm: bool,
+    pub small_program: i32,
 }
 
 impl Default for OnecatGdnVerify3In1Desc {
@@ -4191,6 +4236,7 @@ impl Default for OnecatGdnVerify3In1Desc {
             rms_eps: 0.0,
             dt_bias_fp32: false,
             gemma_norm: false,
+            small_program: 0,
         }
     }
 }
@@ -6406,6 +6452,29 @@ crate::onecat_ffi_dispatch! {
         bucket_key: u64,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_graph_end_capture_timed(
+        cache: OnecatGraphCache,
+        bucket_key: u64,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_graph_end_capture_timed_solo(
+        cache: OnecatGraphCache,
+        bucket_key: u64,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_graph_launch_timed(
+        cache: OnecatGraphCache,
+        bucket_key: u64,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_graph_read_times(
+        cache: OnecatGraphCache,
+        bucket_key: u64,
+        times_us: *mut f32,
+        labels: *mut *const c_char,
+        capacity: usize,
+        count: *mut usize,
+    ) -> OnecatStatus;
     pub fn onecat_graph_has(cache: OnecatGraphCache, bucket_key: u64) -> bool;
     pub fn onecat_graph_launch(
         cache: OnecatGraphCache,
@@ -6470,7 +6539,30 @@ crate::onecat_ffi_dispatch! {
     pub fn onecat_comm_rank(comm: OnecatComm) -> i32;
     pub fn onecat_comm_world_size(comm: OnecatComm) -> i32;
     pub fn onecat_comm_has_nvlink_p2p(comm: OnecatComm) -> bool;
+    pub fn onecat_comm_route(comm: OnecatComm) -> i32;
     pub fn onecat_comm_set_copy_path(comm: OnecatComm, enabled: bool) -> OnecatStatus;
+    pub fn onecat_comm_set_copy_scatter(comm: OnecatComm, enabled: bool) -> OnecatStatus;
+    pub fn onecat_comm_set_host_sum(comm: OnecatComm, enabled: bool) -> OnecatStatus;
+    pub fn onecat_comm_set_host_sum_routes(
+        comm: OnecatComm,
+        short_sums: bool,
+        long_sums: bool,
+    ) -> OnecatStatus;
+    pub fn onecat_comm_host_sum_active(comm: OnecatComm) -> bool;
+    pub fn onecat_comm_host_sum_long_active(comm: OnecatComm) -> bool;
+    pub fn onecat_comm_reduce_scatter_fp16(
+        comm: OnecatComm,
+        send_buf: *const c_void,
+        recv_buf: *mut c_void,
+        slice_count: usize,
+        count: usize,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_comm_reserve_copy_path(
+        comm: OnecatComm,
+        bytes: usize,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_comm_all_reduce(
         comm: OnecatComm,
         send_buf: *const c_void,
@@ -7120,6 +7212,14 @@ crate::onecat_ffi_dispatch! {
         desc: *const OnecatHcNormDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_hc_mix_m8_in_place(
+        desc: *const OnecatHcMixInPlaceDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_hc_mix_m8_tiled(
+        desc: *const OnecatHcMixInPlaceDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_hc_pack_m8_weights(
         w_down: *const c_void,
         w_inj: *const c_void,
@@ -7336,6 +7436,11 @@ crate::onecat_ffi_dispatch! {
         desc: *const OnecatSpecSelectorDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_spec_selector_score_and_walk_cdf(
+        desc: *const OnecatSpecSelectorDesc,
+        draws: *const f32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
 
     // --- ops_attention.h ---
     pub fn onecat_rope_init_fp64_cache(
@@ -7353,6 +7458,15 @@ crate::onecat_ffi_dispatch! {
         rope_theta: f64,
         yarn_factor: f64,
         yarn_original_max_position: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_rope_fill_step_rows(
+        desc: *const OnecatRopeStepRowsDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_rope_fill_step_dcp(
+        rows: *const OnecatRopeStepRowsDesc,
+        slots: *const OnecatDcpSlotMapDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_qk_norm_rope_kv_write(
@@ -7446,6 +7560,12 @@ crate::onecat_ffi_dispatch! {
     ) -> OnecatStatus;
     pub fn onecat_qsa_qk_norm_rope_kv_write_and_pre_index_fp16(
         desc: *const OnecatQsaFusedPrepDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_qsa_order_pages(
+        pages: *mut i32,
+        num_rows: i32,
+        width: i32,
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_qsa_shard_select_score(
@@ -7603,6 +7723,11 @@ crate::onecat_ffi_dispatch! {
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_attn_dcp_paged_lse(
+        sess: OnecatSession,
+        desc: *const OnecatDcpPagedLseDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_attn_dcp_paged_lse_tiles(
         sess: OnecatSession,
         desc: *const OnecatDcpPagedLseDesc,
         stream: OnecatStream,
@@ -7942,6 +8067,10 @@ crate::onecat_ffi_dispatch! {
         desc: *const OnecatMoeSkinnyNvfp4W2Desc,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_moe_skinny_nvfp4_w2_solo(
+        desc: *const OnecatMoeSkinnyNvfp4W2Desc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_moe_nvfp4_grouped_forward(
         sess: OnecatSession,
         desc: *const OnecatMoeNvfp4GroupedDesc,
@@ -8190,6 +8319,12 @@ crate::onecat_ffi_dispatch! {
     ) -> OnecatStatus;
     pub fn onecat_local_topk_fp16(
         desc: *const OnecatLocalTopkDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_local_bounded_topk_fp16(
+        desc: *const OnecatLocalTopkDesc,
+        scratch: *mut c_void,
+        scratch_bytes: usize,
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_tp_merge_topk_and_sample(

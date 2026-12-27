@@ -142,6 +142,10 @@ typedef struct OnecatGdnVerify3In1Desc {
   float rms_eps;
   bool dt_bias_fp32;
   bool gemma_norm;
+  // 0/1 use eight-row replay (1 selects the small program at <=8 heads).
+  // 2 uses sixteen-row K/V/gate and convolution histories on TP4 Qwen4.
+  // Use the same layout for every verify and flush over these histories.
+  int32_t small_program;
 } OnecatGdnVerify3In1Desc;
 
 OnecatStatus onecat_gdn_verify_fused_3in1(OnecatSession sess,

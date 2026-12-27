@@ -608,6 +608,7 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                 }
                 let active_seqs = scheduled_mtp.seq_ids.len();
                 let active_k = scheduled_mtp.round.mtp_steps.max(0) as usize;
+                let timer = scheduled_mtp.round.clock.as_ref().map(|t| t.check_timer());
                 let (commit_stats, maybe_sync) = if scheduled_mtp.has_stop_strings {
                     scheduler.commit_mtp_round_with_counts(
                         &scheduled_mtp,
@@ -630,6 +631,7 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                     pending_emissions.extend(deferred);
                     (cs, sync)
                 };
+                drop(timer);
                 if !cur.on_primary
                     && lane_pool.is_some()
                     && (commit_stats.finished_seqs > 0
@@ -656,6 +658,9 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                 }
                 let round_s = cur.started_at.elapsed().as_secs_f64();
                 let round_us = (round_s.max(0.0) * 1_000_000.0).round() as u64;
+                tracing::debug!(target: "onecat_engine::copy_price",
+                    "COPY_END k={} accepted={} delivered={} us={}",
+                    active_k, commit_stats.mtp_draft_accepted, commit_stats.mtp_accepted_tokens, round_us);
                 scheduler.observe_step_timing(true, round_us);
                 metrics.total_completion_tokens += commit_stats.decode_tokens as u64;
                 metrics.total_mtp_rounds += commit_stats.mtp_rounds as u64;

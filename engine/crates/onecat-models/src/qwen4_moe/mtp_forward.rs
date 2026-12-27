@@ -116,7 +116,7 @@ impl Qwen4ExecView<'_> {
         let sc = self.scratch;
         let h = sh.hidden_size;
 
-        sh.vocab_embed.lookup_with_scratch(
+        sh.words()?.lookup_with_scratch(
             comm,
             token_ids_ptr,
             DeviceMutPtr::from_buf(mtp_sc.d_emb),

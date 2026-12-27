@@ -157,11 +157,7 @@ impl Qwen4MoeRank {
         let active_k = self.active_capture_k();
         let (k1, pos_ptr, slot_ptr) = {
             let df = self.dflash2_ref()?;
-            (
-                active_k.clamp(1, df.shared.steps) + 1,
-                df.ver_slot_ptr(12),
-                df.sync_slots(),
-            )
+            (active_k + 1, df.ver_slot_ptr(12), df.sync_slots())
         };
         let num_tokens = (bucket_size * k1) as i32;
         self.populate_dflash2_context_kv(sess, num_tokens, k1 as i32, pos_ptr, slot_ptr, stream)
@@ -232,7 +228,7 @@ impl Qwen4MoeRank {
             return Ok(());
         }
         let max_k = df.shared.steps;
-        let verified_k = df.last_verify_k.clamp(1, max_k);
+        let verified_k = df.last_verify_k;
         let eff_b = df.last_verify_eff_b.max(actual_b);
         let k1 = verified_k + 1;
         let num_tokens = (eff_b * k1) as i32;

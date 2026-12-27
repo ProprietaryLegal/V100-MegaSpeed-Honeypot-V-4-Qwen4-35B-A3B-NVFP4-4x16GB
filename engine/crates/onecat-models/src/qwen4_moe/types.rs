@@ -17,6 +17,7 @@ use crate::LinearWeight;
 use crate::blocks::{BucketedGraphRunner, SpecCandidateSelector};
 
 use super::ple_batch::AheadRows;
+use super::step_rope::{RopeTable, StepRopeRows};
 
 /// SM70 Per-Row K=128 Signed-INT8 QPN8 decode weight (47 dB SQNR, cos > 0.99998 vs FP16).
 /// 1 byte/param (2x lower HBM2 traffic than FP16) covering `1 <= M <= 128` (C=1..16).
@@ -358,7 +359,7 @@ pub(super) struct Qwen4DFlash2Shared {
     pub(super) final_norm: DevicePtr,
     pub(super) layers: Vec<DFlash2LayerWeights>,
 
-    pub(super) cos_sin_cache: DeviceBuffer, // full rotary_dim = 128
+    pub(super) rope: RopeTable, // full rotary_dim = 128
     pub(super) k_caches: Vec<DeviceBuffer>,
     pub(super) v_caches: Vec<DeviceBuffer>,
     pub(super) m8_all_ctx_kv: Option<PackedM8Weight>,
@@ -371,6 +372,7 @@ pub(super) struct Qwen4DFlash2CtxScratch {
     pub(super) d_ctx_hidden: DeviceBuffer,
     pub(super) d_draft_k: DeviceBuffer,
     pub(super) d_draft_v: DeviceBuffer,
+    pub(super) step_rope: Option<StepRopeRows>,
     pub(super) ctx_chunk_cap: usize,
 }
 
@@ -380,6 +382,7 @@ impl Qwen4DFlash2CtxScratch {
         shared: &Qwen4DFlash2Shared,
         max_tokens: usize,
         ctx_chunk_cap: usize,
+        stream: OnecatStream,
     ) -> Result<Self> {
         let cap = ctx_chunk_cap.max(1).min(max_tokens.max(1));
         let h = shared.hidden_size as usize;
@@ -394,6 +397,7 @@ impl Qwen4DFlash2CtxScratch {
             d_ctx_hidden: sess.alloc_buffer(cap * h * 2)?,
             d_draft_k: sess.alloc_buffer(cap * df_kv_dim * 2)?,
             d_draft_v: sess.alloc_buffer(cap * df_kv_dim * 2)?,
+            step_rope: shared.rope.step_rows(sess, cap, stream)?,
             ctx_chunk_cap: cap,
         })
     }
@@ -406,6 +410,7 @@ impl Qwen4DFlash2CtxScratch {
             d_ctx_hidden: &self.d_ctx_hidden,
             d_draft_k: &self.d_draft_k,
             d_draft_v: &self.d_draft_v,
+            step_rope: self.step_rope.as_ref(),
             d_ctx_kv_all: None,
             ctx_chunk_cap: self.ctx_chunk_cap,
             allow_global_bss: false,
@@ -421,6 +426,7 @@ pub(super) struct Qwen4DFlash2CtxScratchRef<'a> {
     pub(super) d_ctx_hidden: &'a DeviceBuffer,
     pub(super) d_draft_k: &'a DeviceBuffer,
     pub(super) d_draft_v: &'a DeviceBuffer,
+    pub(super) step_rope: Option<&'a StepRopeRows>,
     pub(super) d_ctx_kv_all: Option<&'a DeviceBuffer>,
     pub(super) ctx_chunk_cap: usize,
     /// `true` on Main Path (exclusive owner of decode-only global BSS GEMMs);
@@ -429,6 +435,7 @@ pub(super) struct Qwen4DFlash2CtxScratchRef<'a> {
 }
 
 pub(super) struct DFlash2State {
+    pub(super) sampling: onecat_plan::q4_sampling::Q4Sampling,
     pub(super) ring: Option<super::dflash2_ring::Ring>,
     pub(super) shared: Arc<Qwen4DFlash2Shared>,
 
@@ -437,6 +444,9 @@ pub(super) struct DFlash2State {
     pub(super) d_aux_cat: DeviceBuffer, // [max_step_tokens, 5 * hidden_size]
     pub(super) d_ctx_hidden: DeviceBuffer, // [max_step_tokens, hidden_size]
     pub(super) d_ctx_kv_all: DeviceBuffer, // [max_df_toks, 5 * 2 * df_kv_dim] FP16
+    /// Rotary rows of the context write and of the draft, when there is no table.
+    pub(super) ctx_step_rope: Option<StepRopeRows>,
+    pub(super) draft_step_rope: Option<StepRopeRows>,
 
     // Coalesced single-DMA i32 metadata slabs (5 draft slots & 12 verify slots,
     // each `meta_slot_elems` i32s = 256B-aligned -> 2 cudaMemcpyAsync instead of 17!)
@@ -495,6 +505,31 @@ pub(super) struct DFlash2State {
 }
 
 impl DFlash2State {
+    /// Skip each anchor. A single sequence already has contiguous mask rows.
+    pub(super) fn mask_hidden_rows(
+        &self,
+        batch: usize,
+        k: usize,
+        stream: OnecatStream,
+    ) -> Result<DevicePtr> {
+        let h = self.shared.hidden_size;
+        if batch == 1 {
+            return Ok(DevicePtr::from_buf_offset(
+                &self.d_draft_hidden,
+                h as usize * 2,
+            ));
+        }
+        onecat_ops::tensor::qpn_gather_rows_fp16(
+            DevicePtr::from_buf(&self.d_draft_hidden),
+            DevicePtr::from_buf_offset(&self.d_draft_mask_row_ids, k * self.draft_mask_stride * 4),
+            DeviceMutPtr::from_buf(&self.d_draft_mask_hidden),
+            (batch * k) as i32,
+            h,
+            stream,
+        )?;
+        Ok(DevicePtr::from_buf(&self.d_draft_mask_hidden))
+    }
+
     /// Where the products in front of an exchange write. The fused exchange mixes every row with the
     /// one before it, so what it reads has a buffer of its own that its output does not write over.
     pub(super) fn partial(&self, fused: bool) -> &DeviceBuffer {
@@ -549,6 +584,7 @@ impl DFlash2State {
             d_ctx_hidden: &self.d_ctx_hidden,
             d_draft_k: &self.d_draft_k,
             d_draft_v: &self.d_draft_v,
+            step_rope: self.ctx_step_rope.as_ref(),
             d_ctx_kv_all: Some(&self.d_ctx_kv_all),
             ctx_chunk_cap: (self.d_ctx_hidden.len() / row_bytes).max(1),
             allow_global_bss: true,

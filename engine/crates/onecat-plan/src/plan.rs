@@ -13,7 +13,9 @@ use crate::accel::{
 use crate::config::{EngineConfig, KvCodecKind};
 use crate::host_kv_budget::{HostKvPlan, resolve_host_kv_plan};
 use crate::lane::PrefillLanePlan;
+use crate::lane_policy::LanePolicy;
 use crate::model_config::{ModelConfig, ModelFamily, QuantScheme};
+use crate::q4_links::Q4LinkPlan;
 use crate::qwen4_rope::Qwen4Rope;
 use crate::scheduler_config::SchedulerPolicyConfig;
 use crate::state_pool_budget::{
@@ -61,6 +63,11 @@ pub struct SM70ExecutionPlan {
     pub max_concurrency: usize,
     pub prefill_chunk: usize,
     pub enable_cudagraph: bool,
+    /// Profile single-chat speculative graph replays. All ranks use the same schedule.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub round_clock: bool,
+    #[serde(default, skip_serializing_if = "crate::switches::ReadMode::is_off")]
+    pub read_clock: crate::switches::ReadMode,
     pub enable_prefix_cache: bool,
     #[serde(default)]
     pub gpu_memory_util: f32,
@@ -70,6 +77,11 @@ pub struct SM70ExecutionPlan {
     pub graph_buckets: Vec<usize>,
     pub kernels: KernelSelection,
     pub vram: VramBudget,
+    /// Local PP4 only. All stages use the same logical pages, with stage-specific byte strides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qwen4_stages: Option<[VramBudget; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qwen4_chunks: Option<crate::qwen4_pp::ChunkPlan>,
     pub accel: AccelerationProfile,
     pub prefill_lane: PrefillLanePlan,
     #[serde(default)]
@@ -80,55 +92,17 @@ pub struct SM70ExecutionPlan {
     pub scheduler: SchedulerPolicyConfig,
     #[serde(default)]
     pub loop_blend: LoopBlendSelection,
+    /// Qwen4 without NVLink: what the ranks switch on.
+    #[serde(default, skip_serializing_if = "Q4LinkPlan::is_off")]
+    pub q4_links: Q4LinkPlan,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::q4_sampling::Q4Sampling::is_off"
+    )]
+    pub q4_sampling: crate::q4_sampling::Q4Sampling,
 }
 
 impl SM70ExecutionPlan {
-    /// Resolves default Decode Context Parallelism (`dcp_size`) for MoE/MLA models whose
-    /// `num_key_value_heads < tp_size` (e.g. Qwen4-35B with 2 KV heads on TP=4 -> `dcp_size = 2`;
-    /// DeepSeek-V4.1 MLA on TP=4 -> `dcp_size = 4`, TP=8 dual-island -> intra-island `dcp_size = 4`;
-    /// Mistral 5 MQA-1 on TP=4 -> `dcp_size = 4`).
-    pub fn resolve_default_dcp_size(model_cfg: &ModelConfig, tp_size: usize) -> usize {
-        if model_cfg.family == ModelFamily::DeepseekV41
-            && tp_size > 1
-            && tp_size.is_power_of_two()
-            && tp_size <= 8
-        {
-            return tp_size.min(4);
-        }
-        if model_cfg.family == ModelFamily::Mistral5
-            && model_cfg.num_key_value_heads == 1
-            && tp_size > 1
-            && tp_size.is_power_of_two()
-            && tp_size <= 8
-        {
-            return tp_size;
-        }
-        if matches!(
-            model_cfg.family,
-            ModelFamily::Qwen4Moe | ModelFamily::Mistral5
-        ) && model_cfg.num_experts > 0
-            && model_cfg.num_key_value_heads > 0
-            && model_cfg.num_key_value_heads < tp_size
-            && tp_size.is_multiple_of(model_cfg.num_key_value_heads)
-        {
-            let ratio = tp_size / model_cfg.num_key_value_heads;
-            if ratio.is_power_of_two() && ratio <= 8 {
-                return ratio;
-            }
-        }
-        1
-    }
-
-    /// Returns this rank's DCP shard index (`rank % dcp_size`, or `0` when DCP is disabled).
-    #[inline]
-    pub fn dcp_rank(&self, rank: usize) -> usize {
-        if self.dcp_size > 1 {
-            rank % self.dcp_size
-        } else {
-            0
-        }
-    }
-
     /// Pure deterministic planner: resolves exact SM70 kernels and VRAM budgets from
     /// strongly-typed config, probed GPU info, and model config.
     ///
@@ -169,15 +143,19 @@ impl SM70ExecutionPlan {
         scheduler: SchedulerPolicyConfig,
     ) -> Result<Self> {
         scheduler.validate()?;
+        let local = crate::qwen4_pp::prepare(config, model_cfg, &scheduler)?;
+        let config = local.as_ref().unwrap_or(config);
         // Fixed before any capacity decision so every KV backend gets the same positions.
         let qwen4_rope = model_cfg.resolve_qwen4_rope(config.max_context)?;
+        let step_rope =
+            model_cfg.family == ModelFamily::Qwen4Moe && crate::step_rope::step_rope_switch()?;
         if !matches!(config.tp_size, 1 | 2 | 4 | 8) {
             bail!("tp_size must be 1, 2, 4, or 8 (got {})", config.tp_size);
         }
         if config.pp_size == 0 {
             bail!("pp_size must be >= 1");
         }
-        if config.pp_size > 1 && !model_cfg.family.supports_pipeline_parallel() {
+        if config.pp_size > 1 && local.is_none() && !model_cfg.family.supports_pipeline_parallel() {
             bail!(
                 "pipeline parallelism (pp_size={}) is not supported for model family {} (use pp_size=1)",
                 config.pp_size,
@@ -324,7 +302,7 @@ impl SM70ExecutionPlan {
             }
             ok
         } else {
-            true
+            local.is_none()
         };
 
         // 3. Validate model head & FFN sharding divisibility
@@ -445,8 +423,9 @@ impl SM70ExecutionPlan {
         } else {
             &config.pack_dir
         };
+        let pack_probe = crate::accel::probe_onecw_pack(pack_dir);
         model_cfg.check_qsa_index(
-            crate::accel::probe_onecw_pack(pack_dir),
+            pack_probe,
             scheduler.qsa_index,
             config.tp_size,
             config.block_size,
@@ -513,7 +492,9 @@ impl SM70ExecutionPlan {
         } else {
             "none"
         };
-        let comm_kernel = if config.tp_size == 1 {
+        let comm_kernel = if local.is_some() {
+            "pp4_local_host"
+        } else if config.tp_size == 1 {
             "single_gpu_noop"
         } else if nvlink_full_mesh {
             "nvlink_p2p_fused_ar_rmsnorm"
@@ -542,7 +523,10 @@ impl SM70ExecutionPlan {
             sampler: map_arch("sm70_gpu_sampler_topk_topp"),
         };
 
-        let accel = AccelerationRegistry::resolve(config, hw_infos, model_cfg);
+        let mut accel = AccelerationRegistry::resolve(config, hw_infos, model_cfg);
+        if local.is_some() {
+            crate::qwen4_pp::describe(&mut accel);
+        }
         let mtp_steps = if accel.spec.active
             && matches!(
                 accel.spec.policy,
@@ -554,6 +538,12 @@ impl SM70ExecutionPlan {
         } else {
             0
         };
+        if mtp_steps > 0 && accel.spec.policy == SpecAccelPolicy::MtpAutoregressive && step_rope {
+            bail!(
+                "ONECAT_Q4_STEP_ROPE serves Qwen4 with a DFlash2 drafter or without drafts: \
+                 the built-in MTP head reads the table over the whole context"
+            );
+        }
 
         let dcp_size = if enable_dcp {
             Self::resolve_default_dcp_size(model_cfg, config.tp_size)
@@ -563,64 +553,71 @@ impl SM70ExecutionPlan {
 
         // 5. Exact per-rank VRAM budget, Mini-PD Prefill Lane, and VRAM-aware concurrency.
         let first = selected_hw[0];
+        let q4_sampling = if model_cfg.family == ModelFamily::Qwen4Moe {
+            crate::q4_sampling::Q4Sampling::load(
+                mtp_steps > 0 && accel.spec.policy == SpecAccelPolicy::DFlash2Parallel,
+                (first.sm_major, first.sm_minor) == (7, 0),
+                config.tp_size,
+            )?
+        } else {
+            Default::default()
+        };
         let spec_budget = (accel.spec.policy, mtp_steps);
-        let budget = resolve_budget_and_concurrency(
-            &effective,
+        let spec_dynamic =
+            accel.spec.active && spec_dynamic_active(config, model_cfg, accel.spec_draft_steps);
+        let (round_clock, read_clock) = crate::switches::validated_clocks(
+            config,
             model_cfg,
-            first,
-            crate::lane_policy::LanePolicy {
-                nvlink_full_mesh,
-                compact: scheduler.compact_prefill_lane,
-                enabled: scheduler.prefill_lane,
-            },
+            nvlink_full_mesh,
             spec_budget,
-            (scheduler.prefix_state_vram_ratio, scheduler.qsa_index),
-            dcp_size,
-            min_total_vram,
-            min_free_vram,
+            spec_dynamic,
+            kv_codec,
         )?;
+        let timed = round_clock || !read_clock.is_off();
+        let mut lanes =
+            LanePolicy::from_scheduler(&scheduler, model_cfg.family, nvlink_full_mesh, timed)?;
+        lanes.copy_wide = q4_sampling.copy_wide;
+        lanes
+            .q4_links
+            .report_inactive(config.tp_size, nvlink_full_mesh);
+        let (budget, qwen4_stages) = if local.is_some() {
+            let (budget, stages) =
+                crate::qwen4_pp::budget(&effective, model_cfg, &selected_hw, lanes, &scheduler)?;
+            (budget, Some(stages))
+        } else {
+            (
+                resolve_budget_and_concurrency(
+                    &effective,
+                    model_cfg,
+                    first,
+                    lanes,
+                    spec_budget,
+                    (scheduler.prefix_state_vram_ratio, scheduler.qsa_index),
+                    dcp_size,
+                    min_total_vram,
+                    min_free_vram,
+                )?,
+                None,
+            )
+        };
         let resolved_max_concurrency = budget.max_concurrency;
+        q4_sampling.check_wide(
+            config.tp_size,
+            mtp_steps,
+            resolved_max_concurrency,
+            !spec_dynamic
+                && !budget.prefill_lane.enabled
+                && crate::q4_sampling::wide_layout(config, model_cfg),
+        )?;
         let resolved_prefill_chunk = budget.prefill_chunk;
+        read_clock.check_prompt(resolved_prefill_chunk, dcp_size, &scheduler, kv_codec)?;
         // The planner may step the chunk down to fit VRAM; the cap is checked against that value.
         if let Some(short) = scheduler.short_prompt_chunking {
             short.validate(resolved_prefill_chunk)?;
         }
         let vram = budget.vram;
         let prefill_lane = budget.prefill_lane;
-        if vram.num_kv_blocks < 16 {
-            let gib = 1024.0 * 1024.0 * 1024.0;
-            let total_gib = min_total_vram as f64 / gib;
-            let free_gib = min_free_vram as f64 / gib;
-            let usable_gib = vram.usable_vram_bytes as f64 / gib;
-            let weights_gib = vram.estimated_weights_bytes as f64 / gib;
-            let scratch_gib = vram.activation_workspace_bytes as f64 / gib;
-            let gdn_gib = vram.gdn_state_bytes as f64 / gib;
-            let occupied_hint = if min_total_vram > 0 && min_free_vram * 5 < min_total_vram * 4 {
-                format!(
-                    "; note: only {free_gib:.2}/{total_gib:.2} GiB GPU VRAM is currently free \
-                     (another process may be occupying {:.2} GiB)",
-                    min_total_vram.saturating_sub(min_free_vram) as f64 / gib
-                )
-            } else {
-                String::new()
-            };
-            bail!(
-                "insufficient VRAM for KV cache: only {} blocks ({} tokens) available after {weights_gib:.2} GiB weights \
-                 (usable={usable_gib:.2} GiB of {total_gib:.2} GiB total / {free_gib:.2} GiB free, \
-                 scratch+reserves={scratch_gib:.2} GiB, gdn={gdn_gib:.2} GiB; \
-                 try --kv-codec fp8/int8, lower --max-concurrency, or higher --gpu-memory-util){occupied_hint}",
-                vram.num_kv_blocks,
-                vram.kv_capacity_tokens,
-            );
-        }
-        let spec_dynamic =
-            accel.spec.active && spec_dynamic_active(config, model_cfg, accel.spec_draft_steps);
-        let pack_dir = if !config.pack_dir.as_os_str().is_empty() {
-            config.pack_dir.as_path()
-        } else {
-            model_cfg.sources.pack_dir.as_path()
-        };
-        let pack_probe = crate::accel::probe_onecw_pack(pack_dir);
+        vram.check_minimum(min_total_vram, min_free_vram)?;
         let host_kv = resolve_host_kv_plan(
             model_cfg,
             hicache_cpu_gb,
@@ -755,6 +752,8 @@ impl SM70ExecutionPlan {
             max_concurrency: resolved_max_concurrency,
             prefill_chunk: resolved_prefill_chunk,
             enable_cudagraph: config.enable_cudagraph,
+            round_clock,
+            read_clock,
             enable_prefix_cache: config.enable_prefix_cache,
             gpu_memory_util: config.gpu_memory_util,
             hicache_cpu_gb,
@@ -763,12 +762,24 @@ impl SM70ExecutionPlan {
             graph_buckets,
             kernels,
             vram,
+            qwen4_stages,
+            qwen4_chunks: if local.is_some() {
+                Some(crate::qwen4_pp::ChunkPlan::load(
+                    resolved_prefill_chunk,
+                    mtp_steps,
+                    resolved_max_concurrency,
+                )?)
+            } else {
+                None
+            },
             accel,
             prefill_lane,
             host_kv,
             prefix_state,
             scheduler,
             loop_blend: LoopBlendSelection::Auto,
+            q4_sampling,
+            q4_links: lanes.links(config.tp_size, model_cfg, pack_probe, spec_budget),
         })
     }
 }

@@ -280,6 +280,11 @@ impl ContinuousScheduler {
             .len()
             .saturating_sub(job.computed_tokens);
         self.running.push(ActiveSequence {
+            chat_copy: self.chat_index(
+                &job.req,
+                job.preempted_generated_tokens.len(),
+                job.computed_tokens,
+            ),
             req: job.req,
             gdn_slot: job.gdn_slot,
             mtp_slot: job.mtp_slot,

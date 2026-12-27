@@ -13,10 +13,15 @@ use onecat_ops::{
 };
 use onecat_weights::WeightArena;
 
-use super::{PagedKvArena, require_comm};
+use super::{
+    PagedKvArena,
+    read_clock::{Part, Trace},
+    require_comm,
+};
 
 /// Inputs for one DCP-sharded paged / QSA-sparse attention dispatch.
 pub struct DcpAttentionArgs<'a> {
+    pub dcp_tiles: bool,
     pub q: DevicePtr,
     pub kv_arena: &'a PagedKvArena,
     pub kv_layer_idx: usize,
@@ -65,6 +70,17 @@ impl DcpAttentionState {
         (o_slice, slot)
     }
 
+    /// `(query slices, partial slots received)` one step needs. Two shards exchange as a pair:
+    /// the own and the peer's query, one slot from the peer. More shards gather from every card.
+    #[inline]
+    fn exchange_slots(tp_size: usize, dcp_size: usize) -> (usize, usize) {
+        if dcp_size == 2 {
+            (2, 1)
+        } else {
+            (tp_size, tp_size * dcp_size)
+        }
+    }
+
     /// Exact scratch VRAM bytes allocated by [`Self::alloc`] for a given step geometry.
     #[inline]
     pub fn scratch_vram_bytes(
@@ -79,12 +95,8 @@ impl DcpAttentionState {
         }
         let q_slice = max_step_tokens * local_q_heads * head_dim * 2;
         let (_, slot_bytes) = Self::slot_bytes(max_step_tokens, local_q_heads, head_dim);
-        let send_bytes = if dcp_size == 2 {
-            slot_bytes
-        } else {
-            dcp_size * slot_bytes
-        };
-        max_step_tokens * 4 + tp_size * q_slice + dcp_size * slot_bytes + tp_size * send_bytes
+        let (q_slices, recv_slots) = Self::exchange_slots(tp_size, dcp_size);
+        max_step_tokens * 4 + q_slices * q_slice + (dcp_size + recv_slots) * slot_bytes
     }
 
     /// Allocates all pre-sized GPU scratch buffers required by DCP attention (zero runtime malloc).
@@ -110,11 +122,7 @@ impl DcpAttentionState {
         let max_t = max_step_tokens.max(1);
         let q_slice = max_t * (local_q_heads as usize) * (head_dim as usize) * 2;
         let (_, max_slot) = Self::slot_bytes(max_t, local_q_heads as usize, head_dim as usize);
-        let max_send = if dcp_size == 2 {
-            max_slot
-        } else {
-            dcp_size * max_slot
-        };
+        let (q_slices, recv_slots) = Self::exchange_slots(tp_size, dcp_size);
         Ok(Self {
             rank,
             tp_size,
@@ -125,9 +133,9 @@ impl DcpAttentionState {
             head_dim,
             max_step_tokens: max_t,
             d_mapped_slots: sess.alloc_zeroed(max_t * 4, stream)?,
-            d_q_ag: sess.alloc_buffer(tp_size * q_slice)?,
+            d_q_ag: sess.alloc_buffer(q_slices * q_slice)?,
             d_o_lse_send: sess.alloc_buffer(dcp_size * max_slot)?,
-            d_o_lse_recv: sess.alloc_buffer(tp_size * max_send)?,
+            d_o_lse_recv: sess.alloc_buffer(recv_slots * max_slot)?,
         })
     }
 
@@ -139,14 +147,27 @@ impl DcpAttentionState {
         kv_arena: &PagedKvArena,
         stream: OnecatStream,
     ) -> Result<DevicePtr> {
+        let (desc, slots) = self.slot_map(virtual_slots, num_tokens, kv_arena)?;
+        ops_attn::attn_dcp_map_slots(&desc, stream)?;
+        Ok(slots)
+    }
+
+    /// The layer path and a single producer at the start of the step use
+    /// the same scratch and the same virtual and physical dummy pages.
+    pub(crate) fn slot_map(
+        &self,
+        virtual_slots: DevicePtr,
+        num_tokens: i32,
+        kv_arena: &PagedKvArena,
+    ) -> Result<(OnecatDcpSlotMapDesc, DevicePtr)> {
         if (num_tokens as usize) > self.max_step_tokens {
             bail!(
                 "DcpAttentionState::map_slots: num_tokens={num_tokens} > max={}",
                 self.max_step_tokens
             );
         }
-        ops_attn::attn_dcp_map_slots(
-            &OnecatDcpSlotMapDesc {
+        Ok((
+            OnecatDcpSlotMapDesc {
                 virtual_slots: virtual_slots.as_typed_ptr::<i32>(),
                 phys_slots: DeviceMutPtr::from_buf(&self.d_mapped_slots).as_typed_mut_ptr::<i32>(),
                 num_tokens,
@@ -156,15 +177,24 @@ impl DcpAttentionState {
                 virtual_dummy_block: kv_arena.dummy_block,
                 phys_dummy_block: kv_arena.phys_dummy_block,
             },
-            stream,
-        )?;
-        Ok(DevicePtr::from_buf(&self.d_mapped_slots))
+            DevicePtr::from_buf(&self.d_mapped_slots),
+        ))
     }
 
     /// Executes exact DCP-sharded attention (`AllGather Q -> local sharded paged LSE ->
     /// AllGather (O, LSE) -> exact FP32 LSE combine + optional fused q_gate sigmoid`).
     pub fn forward_attention(
         &self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        args: &DcpAttentionArgs<'_>,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        self.forward_traced(Trace::default(), sess, comm, args, stream)
+    }
+    pub(crate) fn forward_traced(
+        &self,
+        trace: Trace<'_>,
         sess: &Session,
         comm: Option<&Comm>,
         args: &DcpAttentionArgs<'_>,
@@ -213,13 +243,19 @@ impl DcpAttentionState {
             DevicePtr::from_buf_offset(&self.d_q_ag, self.group_base_rank * q_bytes)
         };
 
+        trace.end(Part::QueryExchange, stream)?;
         let kv = &args.kv_arena.layers[args.kv_layer_idx];
         let ks = DevicePtr::from_opt_buf(kv.k_scales.as_ref());
         let vs = DevicePtr::from_opt_buf(kv.v_scales.as_ref());
         let out_base = DeviceMutPtr::from_buf(&self.d_o_lse_send);
         let lse_base = DeviceMutPtr::from_buf_offset(&self.d_o_lse_send, o_slice_bytes);
 
-        ops_attn::attn_dcp_paged_lse(
+        let paged_lse = if args.dcp_tiles {
+            ops_attn::attn_dcp_paged_lse_tiles
+        } else {
+            ops_attn::attn_dcp_paged_lse
+        };
+        paged_lse(
             sess,
             &OnecatDcpPagedLseDesc {
                 q: q_group.as_ptr(),
@@ -258,6 +294,7 @@ impl DcpAttentionState {
             stream,
         )?;
 
+        trace.end(Part::Pages, stream)?;
         let (o0, l0, peer_o, peer_l, stride) = if self.dcp_size == 2 {
             let peer_sub = 1 - self.dcp_rank;
             let peer_rank = (self.group_base_rank + peer_sub) as i32;
@@ -299,6 +336,7 @@ impl DcpAttentionState {
                 send_bytes as i64,
             )
         };
+        trace.end(Part::ReturnExchange, stream)?;
         ops_attn::attn_dcp_lse_combine(
             &OnecatDcpLseCombineDesc {
                 out_partials: o0,
@@ -314,7 +352,8 @@ impl DcpAttentionState {
                 num_shards: self.dcp_size as i32,
             },
             stream,
-        )
+        )?;
+        trace.end(Part::Combine, stream)
     }
 }
 
@@ -442,6 +481,28 @@ impl VocabParallelEmbed {
         num_tokens: i32,
         stream: OnecatStream,
     ) -> Result<()> {
+        self.lookup_traced(
+            Trace::default(),
+            comm,
+            token_ids,
+            output,
+            local_ids_scratch,
+            num_tokens,
+            stream,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn lookup_traced(
+        &self,
+        trace: Trace<'_>,
+        comm: Option<&Comm>,
+        token_ids: DevicePtr,
+        output: DeviceMutPtr,
+        local_ids_scratch: Option<&DeviceBuffer>,
+        num_tokens: i32,
+        stream: OnecatStream,
+    ) -> Result<()> {
         if num_tokens <= 0 {
             return Ok(());
         }
@@ -494,6 +555,7 @@ impl VocabParallelEmbed {
             stream,
         )?;
         let n_elems = (num_tokens as usize) * (self.hidden_size as usize);
+        trace.end(Part::EmbedLookup, stream)?;
         let comm_ref = require_comm(comm, "VocabParallelEmbed::lookup")?;
         ops_comm::all_reduce(
             comm_ref,
@@ -502,7 +564,8 @@ impl VocabParallelEmbed {
             n_elems,
             OnecatDtype::ONECAT_DTYPE_FP16,
             stream,
-        )
+        )?;
+        trace.end(Part::EmbedReduce, stream)
     }
 }
 
@@ -517,7 +580,22 @@ mod tests {
         assert_eq!(o_4k, 8 * 1024 * 1024);
         assert!(slot_4k < 16 * 1024 * 1024 && slot_4k.is_multiple_of(16));
         let scratch = DcpAttentionState::scratch_vram_bytes(4, 2, 4096, 4, 256);
-        assert!(scratch > 80 * 1024 * 1024 && scratch < 85 * 1024 * 1024);
+        // Two of four cards exchange: 2 query slices (own + peer), 2 partial slots to write, 1 slot
+        // from the peer, one i32 a row. A slice is 4,096 x 4 heads x 256 x 2 B = 8 MiB, a slot
+        // adds one f32 a row and head = 64 KiB.
+        const Q: usize = 8 << 20;
+        const SLOT: usize = (8 << 20) + (64 << 10);
+        assert_eq!(scratch, 2 * Q + 2 * SLOT + SLOT + 4096 * 4);
+        // The same pair on two cards (8 local heads) costs twice as much, whatever the TP size.
+        assert_eq!(
+            DcpAttentionState::scratch_vram_bytes(2, 2, 4096, 8, 256),
+            2 * (2 * Q + 3 * SLOT) + 4096 * 4
+        );
+        // Four shards on four cards gather from every card: unchanged.
+        assert_eq!(
+            DcpAttentionState::scratch_vram_bytes(4, 4, 4096, 4, 256),
+            4 * Q + 4 * SLOT + 16 * SLOT + 4096 * 4
+        );
         assert_eq!(DcpAttentionState::scratch_vram_bytes(4, 1, 4096, 4, 256), 0);
         assert_eq!(
             VocabParallelEmbed::classify_shape(248_320, 248_320, 2, 4).unwrap(),

@@ -23,7 +23,30 @@ impl HybridGdnPool {
         alloc_standalone_meta: bool,
         stream: OnecatStream,
     ) -> Result<()> {
+        self.init_sized_verify_replay(
+            sess,
+            rank,
+            max_batch,
+            k1,
+            alloc_standalone_meta,
+            false,
+            stream,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn init_sized_verify_replay(
+        &mut self,
+        sess: &Session,
+        rank: usize,
+        max_batch: usize,
+        k1: usize,
+        alloc_standalone_meta: bool,
+        wide_history: bool,
+        stream: OnecatStream,
+    ) -> Result<()> {
         let num_layers = self.layers.len();
+        let history = if wide_history { 16usize } else { 8 };
         let enabled = verify_replay_dims_eligible(
             num_layers,
             self.k_head_dim,
@@ -51,7 +74,7 @@ impl HybridGdnPool {
         }
 
         let rbuf_layer_bytes = if enabled {
-            let seq_floats = 8usize
+            let seq_floats = history
                 * ((self.k_heads_local as usize) * 128
                     + (self.v_heads_local as usize) * 128
                     + (self.v_heads_local as usize) * 2);
@@ -60,7 +83,7 @@ impl HybridGdnPool {
             0
         };
         let chist_layer_bytes = if enabled {
-            2 * max_batch * 8usize * (self.qkv_dim_local as usize) * 2
+            2 * max_batch * history * (self.qkv_dim_local as usize) * 2
         } else {
             0
         };
@@ -106,6 +129,7 @@ impl HybridGdnPool {
         }
 
         self.replay = Some(GdnReplayState {
+            wide_history,
             enabled,
             rbuf_nmax: max_batch,
             rbuf_layer_bytes,
@@ -122,6 +146,12 @@ impl HybridGdnPool {
             )),
         });
         Ok(())
+    }
+
+    pub(crate) fn wide_history(&self) -> bool {
+        self.replay
+            .as_ref()
+            .is_some_and(|r| r.wide_history && r.enabled)
     }
 
     /// Thread-safe upload of `(replay_len, rmap)` pairs into standalone `d_replay_meta`.
@@ -207,6 +237,7 @@ impl HybridGdnPool {
                     num_v_heads: self.v_heads_local,
                     num_slots: num_phys_slots,
                     rbuf_nmax: r.rbuf_nmax as i32,
+                    small_program: if r.wide_history { 2 } else { 0 },
                     rms_eps: rms_eps_signed,
                     dt_bias_fp32: true,
                     ..Default::default()

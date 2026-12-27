@@ -588,12 +588,13 @@ impl SharedDFlash2Engine {
         if let Some(ref selector) = self.candidate_selector
             && lm_head.vocab_owned()
         {
-            return selector.select_greedy(
+            return selector.select_path(
                 sess,
                 comm,
                 lm_head,
                 mask_hidden_ptr,
                 self.df_slot_ptr(0),
+                None,
                 k1 as i32,
                 eff_b,
                 active_k,

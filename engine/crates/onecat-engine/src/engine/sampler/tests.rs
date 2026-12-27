@@ -4,6 +4,9 @@
 
 use super::*;
 
+#[path = "coupled_tests.rs"]
+mod coupled;
+
 #[test]
 fn full_vocab_chunks_keep_absolute_row_offsets_and_skip_sparse_gaps() {
     let chunks =

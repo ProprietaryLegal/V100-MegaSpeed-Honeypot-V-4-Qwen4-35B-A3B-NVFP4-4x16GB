@@ -233,6 +233,7 @@ impl Qwen4ExecView<'_> {
         &self,
         li: usize,
         virtual_slots: DevicePtr,
+        mapped: Option<DevicePtr>,
         num_tokens: i32,
         stream: OnecatStream,
     ) -> Result<(DevicePtr, bool)> {
@@ -250,7 +251,9 @@ impl Qwen4ExecView<'_> {
             )?;
             return Ok((slots, true));
         }
-        let slots = if let Some(dcp) = self.dcp {
+        let slots = if let Some(slots) = mapped {
+            slots
+        } else if let Some(dcp) = self.dcp {
             dcp.map_slots(virtual_slots, num_tokens, &sh.kv_arena, stream)?
         } else {
             virtual_slots
@@ -444,6 +447,7 @@ impl Qwen4ExecView<'_> {
                         comm,
                         &DcpAttentionArgs {
                             q: sub_q,
+                            dcp_tiles: false,
                             kv_arena: &sh.kv_arena,
                             kv_layer_idx: li,
                             block_table: attn_bt,
@@ -550,10 +554,16 @@ impl Qwen4ExecView<'_> {
             flags,
             stream,
         )?;
-        dcp.forward_attention(
+        dcp.forward_traced(
+            self.trace,
             sess,
             comm,
             &DcpAttentionArgs {
+                dcp_tiles: self.allow_verify_gdn_3in1
+                    && !use_sparse
+                    && sh
+                        .small_programs
+                        .tiles_at(num_seqs, num_tokens, max_q_len, max_kv_len),
                 q: DevicePtr::from_buf(&sc.d_qkv),
                 kv_arena: &sh.kv_arena,
                 kv_layer_idx: li,

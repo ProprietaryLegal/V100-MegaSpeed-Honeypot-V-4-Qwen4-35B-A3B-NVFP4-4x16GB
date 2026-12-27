@@ -25,8 +25,8 @@ use crate::LinearWeight;
 
 use super::{UnifiedLmHead, require_comm};
 
-/// Canonical DFlash2 candidate selector lattice width (`selector_top_k`).
-pub const DEFAULT_SELECTOR_TOP_K: usize = 16;
+pub use onecat_plan::q4_links::DEFAULT_SELECTOR_TOP_K;
+use onecat_plan::q4_links::selector_rows;
 
 const HIDDEN_PROJECTION: &str = "dflash2.candidate_selector.hidden_projection.weight";
 const PREDECESSOR_CODEBOOK: &str = "dflash2.candidate_selector.predecessor_codebook";
@@ -139,7 +139,7 @@ impl SelectorBufferBytes {
         } else {
             (0, 0, 0, 0)
         };
-        let rows_per_b_max = max_k * top_k + 1 + max_k.saturating_sub(1) * top_k;
+        let rows_per_b_max = selector_rows(max_k, top_k);
         Self {
             local_vals: rows * top_k * 4,
             local_ids: rows * top_k * 4,
@@ -199,6 +199,39 @@ pub struct SpecCandidateSelector {
 }
 
 impl SpecCandidateSelector {
+    /// Read the full predecessor lattice, including columns outside the selected path.
+    pub(crate) fn snapshot(
+        &self,
+        anchor: i32,
+        out: &DeviceBuffer,
+        stream: OnecatStream,
+    ) -> Result<crate::ScoreProbe> {
+        anyhow::ensure!(
+            self.top_k == 16 && self.tp_size == 4,
+            "expected TP4 selector with 16 columns"
+        );
+        let mut ids = vec![0; 7 * 16];
+        let mut scores = vec![0.; 7 * 16 * 16];
+        let mut draft = vec![0; 7];
+        self.d_global_ids.copy_to_host_slice(&mut ids, stream)?;
+        self.d_scores.copy_to_host_slice(&mut scores, stream)?;
+        out.copy_to_host_slice(&mut draft, stream)?;
+        onecat_ops::stream_sync(stream)?;
+        Ok(crate::ScoreProbe {
+            anchor,
+            ids,
+            scores,
+            draft,
+        })
+    }
+
+    /// Whether the pack carries a selector ([`Self::try_load`] then loads it or fails).
+    pub fn in_pack(arena: &WeightArena) -> bool {
+        [HIDDEN_PROJECTION, PREDECESSOR_CODEBOOK, SUCCESSOR_CODEBOOK]
+            .iter()
+            .all(|name| arena.has(name))
+    }
+
     /// Loads `dflash2.candidate_selector.{hidden_projection,predecessor_codebook,
     /// successor_codebook}` from `arena`. Returns `Ok(None)` (and logs it once) when the pack holds
     /// none of them: its drafts are then the argmax of each mask row. Whether the model's
@@ -313,16 +346,17 @@ impl SpecCandidateSelector {
     }
 
     /// Runs full-vocabulary Top-K unary projection + TP merge + low-rank bilinear
-    /// `CandidateSelector` edge scoring + greedy sequential path walk into `out_draft_ids`.
+    /// `CandidateSelector` edge scoring + sequential path walk into `out_draft_ids`.
     /// 100% CUDA-Graph-capturable (zero host sync, zero dynamic allocation).
     #[allow(clippy::too_many_arguments)]
-    pub fn select_greedy(
+    pub fn select_path(
         &self,
         sess: &Session,
         comm: Option<&Comm>,
         lm_head: &UnifiedLmHead,
         mask_hidden: DevicePtr,
         anchor_ids: DevicePtr,
+        draws: Option<DevicePtr>,
         anchor_stride: i32,
         eff_b: usize,
         active_k: usize,
@@ -349,10 +383,10 @@ impl SpecCandidateSelector {
         }
         let use_qpn4_topk = lm_head.qpn4_draft().is_some()
             && lm_head.weight.as_fp16_ptr().is_some()
-            && lm_head.hidden_size >= 1024
-            && (lm_head.hidden_size % 128) == 0
-            && (lm_head.vocab_local % 32) == 0
-            && lm_head.vocab_local >= 10_240;
+            && onecat_plan::int4_head_serves_selector(
+                lm_head.vocab_local.max(0) as usize,
+                lm_head.hidden_size.max(0) as usize,
+            );
         let use_qpn8_topk = !use_qpn4_topk
             && lm_head.qpn8_target().is_some()
             && (lm_head.vocab_local % 32) == 0
@@ -562,7 +596,7 @@ impl SpecCandidateSelector {
         if self.sharded {
             let comm_ref = require_comm(comm, "SpecCandidateSelector codebook all_reduce")?;
             ops_spec::spec_selector_lookup_sharded(&desc, stream)?;
-            let rows_per_b = active_k * top_k + 1 + active_k.saturating_sub(1) * top_k;
+            let rows_per_b = selector_rows(active_k, top_k);
             let elem_count = eff_b * rows_per_b * (self.rank_dim as usize);
             ops_comm::all_reduce(
                 comm_ref,
@@ -575,8 +609,11 @@ impl SpecCandidateSelector {
             desc.lookup_reduced = self.d_lookup.as_ptr();
         }
 
-        // 5. Score bilinear transition lattice & run greedy path walk into `out_draft_ids`.
-        ops_spec::spec_selector_score_and_walk_greedy(&desc, stream)
+        // 5. Score the bilinear transitions and walk by argmax or the supplied quantiles.
+        match draws {
+            Some(u) => ops_spec::spec_selector_score_and_walk_cdf(&desc, u, stream),
+            None => ops_spec::spec_selector_score_and_walk_greedy(&desc, stream),
+        }
     }
 }
 

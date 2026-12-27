@@ -92,6 +92,9 @@ pub struct ModelConfig {
     pub qsa_indexer: crate::QsaIndexer,
     #[serde(default)]
     pub has_dflash2: bool,
+    /// MLP width of an external DFlash2 drafter, read from its own config before packing.
+    #[serde(skip)]
+    pub dflash2_intermediate_size: Option<usize>,
     pub family: ModelFamily,
     pub architecture: String,
     pub model_type: String,
@@ -281,7 +284,15 @@ impl ModelConfig {
             raw_vocab_size
         };
         let hidden_size = get_usize(text, "hidden_size", 5120);
-        let intermediate_size = get_usize(text, "intermediate_size", 17408);
+        // A model whose layers are all expert layers (Qwen4-35B-A3B) names no dense MLP width: the
+        // widest MLP it runs is then an expert's, not the dense family's 17,408.
+        let dense_width_default = match text.get("moe_intermediate_size").and_then(Value::as_u64) {
+            Some(expert) if family == ModelFamily::Qwen4Moe && num_experts > 0 => {
+                (expert as usize).max(get_usize(text, "shared_expert_intermediate_size", 512))
+            }
+            _ => 17408,
+        };
+        let intermediate_size = get_usize(text, "intermediate_size", dense_width_default);
         let num_hidden_layers = get_usize(text, "num_hidden_layers", 64);
         let loop_extra_kv_layers =
             text.get("loop_config")
@@ -460,6 +471,7 @@ impl ModelConfig {
             sources: Arc::default(),
             qsa_indexer: Default::default(),
             has_dflash2: false,
+            dflash2_intermediate_size: None,
             family,
             architecture,
             model_type,

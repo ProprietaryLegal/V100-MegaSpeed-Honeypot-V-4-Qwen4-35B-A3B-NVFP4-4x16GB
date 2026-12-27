@@ -295,6 +295,17 @@ bool is_nvlink_disabled_by_env() noexcept {
   return disabled;
 }
 
+// Test switch: the cards keep reaching each other directly, but the library treats every link as one
+// without native atomics, as behind a PCIe switch. Topology, communicator and planner all follow
+// it, so an NVLink board runs the code that such a machine runs. The bytes still cross NVLink.
+bool is_peer_only_by_env() noexcept {
+  static const bool peer_only = []() {
+    const char* v = std::getenv("ONECAT_Q4_PEER_ONLY");
+    return v != nullptr && v[0] == '1' && v[1] == '\0';
+  }();
+  return peer_only;
+}
+
 }  // namespace onecat::detail
 
 extern "C" {
@@ -365,7 +376,7 @@ OnecatStatus onecat_device_query(int32_t device_id,
   }
 
   uint32_t peers_mask = 0;
-  if (!onecat::detail::is_nvlink_disabled_by_env()) {
+  if (!onecat::detail::is_nvlink_disabled_by_env() && !onecat::detail::is_peer_only_by_env()) {
     const int32_t max_peers = std::min<int32_t>(count, 32);
     for (int32_t peer = 0; peer < max_peers; ++peer) {
       if (peer == device_id) {

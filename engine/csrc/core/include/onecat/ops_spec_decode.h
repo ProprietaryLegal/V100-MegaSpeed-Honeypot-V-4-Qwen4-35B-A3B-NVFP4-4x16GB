@@ -291,6 +291,13 @@ typedef struct OnecatLocalTopkDesc {
 OnecatStatus onecat_local_topk_fp16(const OnecatLocalTopkDesc* desc,
                                     OnecatStream stream);
 
+// Packed-only FP16 top 20 for bounded draws. No LSE or probe (both -inf).
+// Eight equal vocabulary slices, 320 scratch words per row, disjoint from
+// logits and output. Caller may reuse scratch on the stream after this call.
+OnecatStatus onecat_local_bounded_topk_fp16(const OnecatLocalTopkDesc* desc,
+                                            void* scratch, size_t scratch_bytes,
+                                            OnecatStream stream);
+
 typedef struct OnecatTpMergeSampleDesc {
   // Either provide gathered_packed [tp_size, num_rows, 2*k + 2] OR separate arrays:
   const uint32_t* gathered_packed;     // Optional [tp_size, num_rows, 2*k + 2]

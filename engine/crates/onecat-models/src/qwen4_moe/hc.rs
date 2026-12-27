@@ -7,59 +7,22 @@ use onecat_ops::comm as ops_comm;
 use onecat_ops::norm_hc as ops_hc;
 use onecat_ops::{
     Comm, DeviceMutPtr, DevicePtr, HcPeerPool, OnecatCommRmsNormDesc, OnecatDtype,
-    OnecatHc1HopDesc, OnecatHcCombineDesc, OnecatHcNormDesc, OnecatHcPeerReduceDesc,
-    OnecatHcPeerUpMixDesc, OnecatRmsNormDesc, OnecatStream, P2pLlHandle, Session,
+    OnecatHc1HopDesc, OnecatHcCombineDesc, OnecatHcMixInPlaceDesc, OnecatHcNormDesc,
+    OnecatHcPeerReduceDesc, OnecatHcPeerUpMixDesc, OnecatRmsNormDesc, OnecatStream, P2pLlHandle,
+    Session,
 };
 
-use crate::LinearWeight;
+use crate::blocks::read_clock::Part;
 use crate::blocks::require_comm;
 
+use super::hc_m8::HcM8;
 use super::linear::linear_forward_fast;
 use super::shared::Qwen4ExecView;
 use super::types::HcWeights;
 
+mod projection;
+
 impl Qwen4ExecView<'_> {
-    #[inline]
-    fn fp16_inject_ptr(&self, hc: &HcWeights) -> Option<DevicePtr> {
-        let sh = self.shared;
-        match &hc.inject {
-            Some(LinearWeight::Fp16 { weight, n, k })
-                if *n == sh.hc_count && *k == sh.hyper_dim =>
-            {
-                Some(*weight)
-            }
-            _ => None,
-        }
-    }
-
-    #[inline]
-    fn fp16_up_ptr(&self, hc: &HcWeights, allow_h2560: bool) -> Option<DevicePtr> {
-        let sh = self.shared;
-        let ok = sh.hc_count == 4
-            && ((sh.hidden_size == 2048 && sh.hc_lowrank == 256)
-                || (allow_h2560 && sh.hidden_size == 2560 && sh.hc_lowrank == 320));
-        match &hc.up {
-            LinearWeight::Fp16 { weight, n, k }
-                if ok && *n == sh.hyper_dim && *k == sh.hc_lowrank =>
-            {
-                Some(*weight)
-            }
-            _ => None,
-        }
-    }
-
-    #[inline]
-    fn hc_m8_packed_eligible(&self, hc: &HcWeights, num_tokens: i32) -> bool {
-        let sh = self.shared;
-        self.allow_global_bss_decode_kernels()
-            && num_tokens <= 8
-            && sh.hidden_size == 2048
-            && sh.hc_count == 4
-            && sh.hc_lowrank == 256
-            && hc.m8_down_packed.is_some()
-            && hc.m8_up_packed.is_some()
-    }
-
     #[inline]
     fn run_hc_norm_step(
         &self,
@@ -122,8 +85,9 @@ impl Qwen4ExecView<'_> {
         let sc = self.scratch;
         if let Some(nhc) = next_hc {
             let m8_fuses_inj = !force_inj_kernel
-                && self.hc_m8_packed_eligible(nhc, num_tokens)
-                && nhc.m8_down_has_inj;
+                && self
+                    .hc_m8(nhc, num_tokens)
+                    .is_some_and(|form| form.fuses_inj());
             let next_inj = if !m8_fuses_inj && sh.hc_count <= 32 {
                 self.fp16_inject_ptr(nhc)
             } else {
@@ -190,39 +154,6 @@ impl Qwen4ExecView<'_> {
             stream,
         )?;
         Ok((false, false))
-    }
-
-    #[inline]
-    #[allow(clippy::too_many_arguments)]
-    fn run_hc_down_silu(
-        &self,
-        sess: &Session,
-        hc: &HcWeights,
-        num_tokens: i32,
-        ws_ptr: DeviceMutPtr,
-        ws_bytes: usize,
-        stream: OnecatStream,
-    ) -> Result<()> {
-        let sh = self.shared;
-        let sc = self.scratch;
-        linear_forward_fast(
-            &hc.down,
-            sess,
-            DevicePtr::from_buf(&sc.d_hc_normed),
-            DeviceMutPtr::from_buf(&sc.d_hc_lora),
-            num_tokens,
-            1.0,
-            ws_ptr,
-            ws_bytes,
-            stream,
-        )?;
-        ops_hc::silu_scale_fp16(
-            DevicePtr::from_buf(&sc.d_hc_lora),
-            DeviceMutPtr::from_buf(&sc.d_hc_lora),
-            (num_tokens as i64) * (sh.hc_lowrank as i64),
-            1.0f32 / (sh.hc_count as f32),
-            stream,
-        )
     }
 
     #[inline]
@@ -305,8 +236,8 @@ impl Qwen4ExecView<'_> {
     ) -> Result<()> {
         let sc = self.scratch;
         let mut inj_done = inj_already_done;
-        let m8_ok = self.hc_m8_packed_eligible(hc, num_tokens);
-        let m8_fuses_inj = m8_ok && hc.m8_down_has_inj;
+        let m8 = self.hc_m8(hc, num_tokens);
+        let m8_fuses_inj = m8.as_ref().is_some_and(HcM8::fuses_inj);
         // 1. Per-stream GemmaRMSNorm (+ fused inject whenever m8_down does not fuse it):
         //    d_hyper -> d_hc_normed [T, HC*H]
         if !norm_already_done {
@@ -323,29 +254,50 @@ impl Qwen4ExecView<'_> {
         // Fast Volta SM70 Packed M8 fused mHC path for 1 <= M <= 8 (~800 GB/s,
         // ZERO SMEM weight staging, ZERO K-loop syncs, 2 launches total!).
         // For M >= 9, cuBLAS Volta HMMA884 SASS is 2-3.5x faster.
-        if m8_ok && let (Some(down_p), Some(up_p)) = (&hc.m8_down_packed, &hc.m8_up_packed) {
-            let do_inj = compute_inject && !inj_done && hc.m8_down_has_inj;
-            ops_hc::hc_down_silu_inj_m8_packed(
-                DevicePtr::from_buf(&sc.d_hc_normed),
-                DevicePtr::from_buf(down_p),
-                DeviceMutPtr::from_buf(&sc.d_hc_lora),
-                if do_inj {
-                    DeviceMutPtr::from_buf(&sc.d_hc_inj)
-                } else {
-                    DeviceMutPtr::null()
-                },
-                num_tokens,
-                do_inj,
-                stream,
-            )?;
-            ops_hc::hc_up_mix_m8_packed(
-                DevicePtr::from_buf(&sc.d_hc_lora),
-                DevicePtr::from_buf(up_p),
-                DevicePtr::from_buf(&sc.d_hc_normed),
-                DeviceMutPtr::from_buf(&sc.d_hidden),
-                num_tokens,
-                stream,
-            )?;
+        if let Some(form) = m8 {
+            let do_inj = compute_inject && !inj_done && form.fuses_inj();
+            let out_inj = if do_inj {
+                DeviceMutPtr::from_buf(&sc.d_hc_inj)
+            } else {
+                DeviceMutPtr::null()
+            };
+            match form {
+                HcM8::Packed { down, up, .. } => {
+                    ops_hc::hc_down_silu_inj_m8_packed(
+                        DevicePtr::from_buf(&sc.d_hc_normed),
+                        DevicePtr::from_buf(down),
+                        DeviceMutPtr::from_buf(&sc.d_hc_lora),
+                        out_inj,
+                        num_tokens,
+                        do_inj,
+                        stream,
+                    )?;
+                    ops_hc::hc_up_mix_m8_packed(
+                        DevicePtr::from_buf(&sc.d_hc_lora),
+                        DevicePtr::from_buf(up),
+                        DevicePtr::from_buf(&sc.d_hc_normed),
+                        DeviceMutPtr::from_buf(&sc.d_hidden),
+                        num_tokens,
+                        stream,
+                    )?;
+                }
+                HcM8::InPlace { down, up, inj } => self.shared.hc_in_place.mix(
+                    &OnecatHcMixInPlaceDesc {
+                        x_normed: sc.d_hc_normed.as_ptr(),
+                        w_down: down.as_ptr(),
+                        w_inj: inj
+                            .filter(|_| do_inj)
+                            .unwrap_or_else(DevicePtr::null)
+                            .as_ptr(),
+                        w_up: up.as_ptr(),
+                        out_lora: sc.d_hc_lora.as_mut_ptr(),
+                        out_inj: out_inj.as_mut_ptr(),
+                        out_hidden: sc.d_hidden.as_mut_ptr(),
+                        num_tokens,
+                    },
+                    stream,
+                )?,
+            }
             if compute_inject && !inj_done && !do_inj {
                 self.run_hc_inject_fallback(sess, hc, num_tokens, ws_ptr, ws_bytes, stream)?;
             }
@@ -353,7 +305,7 @@ impl Qwen4ExecView<'_> {
         }
 
         // Prefill / generic path: down-proj + SiLU(x / hc_count) + up-mix + optional inject.
-        self.run_hc_down_silu(sess, hc, num_tokens, ws_ptr, ws_bytes, stream)?;
+        self.run_hc_down_silu(sess, hc, 0, num_tokens, ws_ptr, ws_bytes, stream)?;
         if let Some(w_up) = self.fp16_up_ptr(hc, false) {
             ops_hc::hc_up_mix(
                 DevicePtr::from_buf(&sc.d_hc_lora),
@@ -377,7 +329,7 @@ impl Qwen4ExecView<'_> {
         if compute_inject && !inj_done {
             self.run_hc_inject_fallback(sess, hc, num_tokens, ws_ptr, ws_bytes, stream)?;
         }
-        Ok(())
+        self.trace.end(Part::Hc, stream)
     }
 
     #[inline]
@@ -453,6 +405,7 @@ impl Qwen4ExecView<'_> {
                 hc_count: sh.hc_count,
                 per_branch_norm: nhc.per_branch_norm,
                 eps: sh.rms_eps,
+                small_program: sh.small_programs.hc_program(num_tokens, qpn8_mode),
                 ..Default::default()
             },
             stream,
@@ -528,6 +481,7 @@ impl Qwen4ExecView<'_> {
                 OnecatDtype::ONECAT_DTYPE_FP16,
                 stream,
             )?;
+            self.trace.end(Part::AllReduce, stream)?;
             DevicePtr::from_buf(&sc.d_hidden)
         } else {
             src_ptr
@@ -588,6 +542,20 @@ impl Qwen4ExecView<'_> {
         ws_bytes: usize,
         stream: OnecatStream,
     ) -> Result<DevicePtr> {
+        if comm.host_sum_long_active() {
+            return self.mix_host_rows(
+                sess,
+                hc,
+                num_tokens,
+                sp_lt,
+                compute_inject,
+                norm_already_done,
+                inj_already_done,
+                ws_ptr,
+                ws_bytes,
+                stream,
+            );
+        }
         let sh = self.shared;
         let sc = self.scratch;
         let h = sh.hidden_size as usize;
@@ -603,7 +571,7 @@ impl Qwen4ExecView<'_> {
                 stream,
             )?;
         }
-        self.run_hc_down_silu(sess, hc, sp_my_rows, ws_ptr, ws_bytes, stream)?;
+        self.run_hc_down_silu(sess, hc, 0, sp_my_rows, ws_ptr, ws_bytes, stream)?;
         if compute_inject && !inj_done {
             self.run_hc_inject_fallback(sess, hc, sp_my_rows, ws_ptr, ws_bytes, stream)?;
         }
@@ -613,7 +581,8 @@ impl Qwen4ExecView<'_> {
             } else {
                 std::ptr::null_mut()
             };
-            return peer.up_mix_allgather(
+            self.trace.end(Part::Hc, stream)?;
+            let out = peer.up_mix_allgather(
                 &OnecatHcPeerUpMixDesc {
                     x_normed: sc.d_hc_normed.as_ptr(),
                     lora: sc.d_hc_lora.as_ptr(),
@@ -624,7 +593,9 @@ impl Qwen4ExecView<'_> {
                     out_rows: num_tokens,
                 },
                 stream,
-            );
+            )?;
+            self.trace.end(Part::HcGather, stream)?;
+            return Ok(out);
         }
         if let Some(w_up) = self.fp16_up_ptr(hc, false) {
             ops_hc::hc_up_mix(
@@ -681,6 +652,15 @@ impl Qwen4ExecView<'_> {
         sp_lt: usize,
         stream: OnecatStream,
     ) -> Result<(bool, bool)> {
+        if comm.host_sum_long_active() {
+            return self.all_reduce_and_hc_combine_from(
+                Some(comm),
+                src_ptr,
+                next_hc,
+                num_tokens,
+                stream,
+            );
+        }
         let sh = self.shared;
         let sc = self.scratch;
         let h = sh.hidden_size as usize;
@@ -727,14 +707,16 @@ impl Qwen4ExecView<'_> {
                 },
                 stream,
             )?;
+            self.trace.end(Part::HcReduce, stream)?;
             return Ok((norm_done, inj_done));
         }
-        ops_comm::all_reduce(
+        // Only this rank's rows are read below. Without scatter mode this is the all-reduce.
+        ops_comm::reduce_scatter_fp16(
             comm,
             src_ptr,
             DeviceMutPtr::from_buf(&sc.d_hidden),
+            sp_lt * h,
             (num_tokens as usize) * h,
-            OnecatDtype::ONECAT_DTYPE_FP16,
             stream,
         )?;
         let blk_slice = DevicePtr::from_buf_offset(&sc.d_hidden, sp_row_start * h * 2);

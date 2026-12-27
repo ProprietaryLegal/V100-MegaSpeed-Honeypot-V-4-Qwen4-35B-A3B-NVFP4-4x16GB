@@ -266,6 +266,7 @@ fn commit_mtp_sync_reconciles_partial_acceptance_seq_len_across_wrap_gpu() -> Re
                 .collect();
             let chosen = cands[acc];
             let round = MtpRoundInput {
+                clock: None,
                 num_seqs: 1,
                 mtp_steps: k as i32,
                 last_accepted_tokens: vec![0],
@@ -280,6 +281,7 @@ fn commit_mtp_sync_reconciles_partial_acceptance_seq_len_across_wrap_gpu() -> Re
                 materialize_logits: false,
                 rope_pos_deltas: Vec::new(),
                 draft_sampling: Vec::new(),
+                copy_drafts: Vec::new(),
             };
             let _slots = mgr.stage_mtp_verify(&round, 1, 128, stream)?;
             assert_eq!(mgr.slot_seq_len[old_slot as usize], base + k + 1);
@@ -338,6 +340,7 @@ fn release_of_uncommitted_verify_candidate_frees_the_pre_round_ring_gpu() -> Res
         let _ring = mgr.bind_slot(old_slot)?;
         let cands: Vec<i32> = (0..=k).map(|j| 10 + j as i32).collect();
         let round = MtpRoundInput {
+            clock: None,
             num_seqs: 1,
             mtp_steps: k as i32,
             last_accepted_tokens: vec![0],
@@ -352,6 +355,7 @@ fn release_of_uncommitted_verify_candidate_frees_the_pre_round_ring_gpu() -> Res
             materialize_logits: false,
             rope_pos_deltas: Vec::new(),
             draft_sampling: Vec::new(),
+            copy_drafts: Vec::new(),
         };
         let _ = mgr.stage_mtp_verify(&round, 1, 128, stream)?;
         // No commit_mtp_sync: the sequence finished in this round.

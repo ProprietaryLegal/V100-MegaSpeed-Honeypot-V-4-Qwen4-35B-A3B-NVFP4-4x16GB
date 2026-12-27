@@ -42,6 +42,14 @@ pub(crate) struct PreflightModel {
     pub(crate) external_dflash2: bool,
 }
 
+pub(crate) fn preflight_bench(input: &PreflightInput<'_>) -> Result<PreflightModel> {
+    let pre = preflight_model_and_overlays(input)?;
+    if input.pp == 4 && pre.model_cfg.family == onecat_plan::ModelFamily::Qwen4Moe {
+        bail!("bench does not support local Qwen4 PP4. Use pp4-forward or one-chat greedy serve");
+    }
+    Ok(pre)
+}
+
 /// Performs deterministic, read-only model/pack/overlay preflight validation.
 ///
 /// Never creates `.1cw` packs, never touches `~/.cache/1cat/packs`, and never allocates GPU memory.
@@ -251,8 +259,11 @@ fn apply_validated_overlays(
 ) -> bool {
     let mut external_dflash2 = false;
     match validated.draft {
-        Some(ExternalDraftKind::DFlash2 { .. }) => {
+        Some(ExternalDraftKind::DFlash2 {
+            intermediate_size, ..
+        }) => {
             model_cfg.has_dflash2 = true;
+            model_cfg.dflash2_intermediate_size = intermediate_size;
             external_dflash2 = true;
         }
         Some(ExternalDraftKind::Dmtp { .. }) => {

@@ -36,12 +36,15 @@ pub use linear_weight::LinearWeight;
 pub use llama_qwen::LlamaQwenRank;
 pub use mistral5::Mistral5Rank;
 pub use muse_glimmer::MuseGlimmerRank;
-pub use qwen4_moe::{PleWarmupSnapshot, Qwen4MoeRank, ple_warmup_status};
+pub use qwen4_moe::{
+    PleWarmupSnapshot, Qwen4MoeRank, arm_links as arm_qwen4_links, ple_warmup_status,
+};
 pub use qwen35_dense::Qwen35DenseRank;
 pub use recipe::{AttentionKind, MacroBlockDesc, ModelRecipe, ResidualKind, SpecDraftKind};
 pub use runner_io::{
-    DraftSamplingSpec, DraftTopKDist, GraphCaptureDims, LoraAdapterSummary, MtpRoundInput,
-    MtpSyncInput, PrefillLaneChunkInput, PrefillLaneRunner, StepInput, VisionStepInput,
+    CopyDraft, DraftSamplingSpec, DraftTopKDist, GraphCaptureDims, LoraAdapterSummary,
+    MtpRoundInput, MtpSyncInput, PrefillLaneChunkInput, PrefillLaneRunner, StepInput,
+    VisionStepInput,
 };
 
 /// CUDA Graph bucket key bases for MTP draft, target verify, and MTP post-verify sync.
@@ -61,8 +64,33 @@ pub const fn spec_graph_key(base: u64, bucket_size: usize, k: usize, max_k: usiz
     }
 }
 
+/// Diagnostic replay of the DFlash2 selector at accepted positions only.
+pub struct ScoreProbeRequest<'a> {
+    pub graphs: &'a GraphCache,
+    pub round: &'a MtpRoundInput,
+    pub drafts: &'a [i32],
+    pub accepted: usize,
+    pub stream: OnecatStream,
+}
+
+pub struct ScoreProbe {
+    pub anchor: i32,
+    pub ids: Vec<i32>,
+    pub scores: Vec<f32>,
+    pub draft: Vec<i32>,
+}
+
 /// Common per-rank model execution interface used by `onecat-engine`.
 pub trait ModelRunner: Send {
+    /// Access the rank's eager prefill events. A bare control has none.
+    fn read_clock(&self) -> Option<&blocks::read_clock::Recorder> {
+        None
+    }
+
+    fn score_probes(&mut self, _request: ScoreProbeRequest<'_>) -> Result<Vec<ScoreProbe>> {
+        bail!("score recording requires Qwen4 DFlash2")
+    }
+
     /// Copies host step metadata into fixed device buffers and zeroes any newly allocated GDN slots.
     fn prepare_step(
         &mut self,

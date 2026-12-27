@@ -2,6 +2,7 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — L0 Fixed-Bucket CUDA Graph Cache.
 #include "runtime/internal.hpp"
+#include "runtime/graph_timing.hpp"
 
 #include <cinttypes>
 #include <memory>
@@ -16,6 +17,8 @@ struct OnecatGraphCacheImpl {
   std::mutex mu;
   std::unordered_map<uint64_t, cudaGraphExec_t> execs;
 
+  std::unordered_map<uint64_t, std::unique_ptr<onecat::detail::TimedGraph>> timed;
+
   ~OnecatGraphCacheImpl() {
     if (device_id < 0) {
       return;
@@ -27,6 +30,7 @@ struct OnecatGraphCacheImpl {
       }
     }
     execs.clear();
+    timed.clear();
   }
 };
 
@@ -103,9 +107,8 @@ OnecatStatus onecat_graph_begin_capture(OnecatGraphCache cache,
   return ONECAT_OK;
 }
 
-OnecatStatus onecat_graph_end_capture(OnecatGraphCache cache,
-                                      uint64_t bucket_key,
-                                      OnecatStream stream) {
+static OnecatStatus end_capture(OnecatGraphCache cache, uint64_t bucket_key,
+                                 OnecatStream stream, size_t timing_slots) {
   if (!cache || !stream) {
     onecat::detail::set_last_error(
         "onecat_graph_end_capture: cache or stream is NULL");
@@ -144,14 +147,27 @@ OnecatStatus onecat_graph_end_capture(OnecatGraphCache cache,
 
   cudaGraphExec_t exec = nullptr;
   cudaError_t inst_err = cudaGraphInstantiateWithFlags(&exec, graph, 0);
-  (void)cudaGraphDestroy(graph);
   if (inst_err != cudaSuccess) {
+    (void)cudaGraphDestroy(graph);
     if (!is_fatal_sticky_cuda_error(inst_err)) {
       (void)cudaGetLastError();
     }
     return onecat::detail::check_cuda(inst_err, __FILE__, __LINE__);
   }
 
+  if (timing_slots) {
+    auto copy = std::make_unique<onecat::detail::TimedGraph>();
+    OnecatStatus status = copy->build(graph, cache->device_id, timing_slots);
+    if (status != ONECAT_OK) {
+      (void)cudaGraphDestroy(graph);
+      (void)cudaGraphExecDestroy(exec);
+      return status;
+    }
+    cache->timed[bucket_key] = std::move(copy);
+  } else {
+    cache->timed.erase(bucket_key);
+  }
+  (void)cudaGraphDestroy(graph);
   auto it = cache->execs.find(bucket_key);
   if (it != cache->execs.end()) {
     if (it->second != nullptr) {
@@ -164,6 +180,23 @@ OnecatStatus onecat_graph_end_capture(OnecatGraphCache cache,
   return ONECAT_OK;
 }
 
+OnecatStatus onecat_graph_end_capture(OnecatGraphCache cache,
+                                      uint64_t bucket_key, OnecatStream stream) {
+  return end_capture(cache, bucket_key, stream, 0);
+}
+
+OnecatStatus onecat_graph_end_capture_timed(OnecatGraphCache cache,
+                                            uint64_t bucket_key,
+                                            OnecatStream stream) {
+  return end_capture(cache, bucket_key, stream, 1024);
+}
+
+OnecatStatus onecat_graph_end_capture_timed_solo(OnecatGraphCache cache,
+                                                 uint64_t bucket_key,
+                                                 OnecatStream stream) {
+  return end_capture(cache, bucket_key, stream, 1536);
+}
+
 bool onecat_graph_has(OnecatGraphCache cache, uint64_t bucket_key) {
   if (!cache) {
     return false;
@@ -172,8 +205,8 @@ bool onecat_graph_has(OnecatGraphCache cache, uint64_t bucket_key) {
   return cache->execs.find(bucket_key) != cache->execs.end();
 }
 
-OnecatStatus onecat_graph_launch(OnecatGraphCache cache, uint64_t bucket_key,
-                                 OnecatStream stream) {
+static OnecatStatus launch(OnecatGraphCache cache, uint64_t bucket_key,
+                           OnecatStream stream, bool timed) {
   if (!cache) {
     onecat::detail::set_last_error("onecat_graph_launch: cache is NULL");
     return ONECAT_ERR_INVALID_ARG;
@@ -219,8 +252,47 @@ OnecatStatus onecat_graph_launch(OnecatGraphCache cache, uint64_t bucket_key,
         bucket_key, cudaGetErrorString(q_err), static_cast<int>(q_err));
     return ONECAT_ERR_CUDA;
   }
+  if (timed) {
+    std::lock_guard<std::mutex> lock(cache->mu);
+    auto it = cache->timed.find(bucket_key);
+    if (it == cache->timed.end() || it->second->pending) {
+      onecat::detail::set_last_error("graph clock: missing or unread timed bucket");
+      return ONECAT_ERR_INVALID_ARG;
+    }
+    ONECAT_CUDA_CHECK(cudaGraphLaunch(it->second->exec, cu_stream));
+    it->second->pending = true;
+    return ONECAT_OK;
+  }
   ONECAT_CUDA_CHECK(cudaGraphLaunch(exec, cu_stream));
   return ONECAT_OK;
+}
+
+OnecatStatus onecat_graph_launch(OnecatGraphCache cache, uint64_t bucket_key,
+                                 OnecatStream stream) {
+  return launch(cache, bucket_key, stream, false);
+}
+
+OnecatStatus onecat_graph_launch_timed(OnecatGraphCache cache, uint64_t bucket_key,
+                                       OnecatStream stream) {
+  return launch(cache, bucket_key, stream, true);
+}
+
+OnecatStatus onecat_graph_read_times(OnecatGraphCache cache, uint64_t bucket_key,
+                                     float* times_us, const char** labels,
+                                     size_t capacity, size_t* count) {
+  if (!cache) {
+    onecat::detail::set_last_error("graph clock: no cache");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  std::lock_guard<std::mutex> lock(cache->mu);
+  auto it = cache->timed.find(bucket_key);
+  if (it == cache->timed.end()) {
+    onecat::detail::set_last_error("graph clock: bucket not captured with timing");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  onecat::detail::ScopedDevice sd(cache->device_id);
+  ONECAT_CUDA_CHECK(sd.err);
+  return it->second->read(times_us, labels, capacity, count);
 }
 
 uint32_t onecat_graph_count(OnecatGraphCache cache) {

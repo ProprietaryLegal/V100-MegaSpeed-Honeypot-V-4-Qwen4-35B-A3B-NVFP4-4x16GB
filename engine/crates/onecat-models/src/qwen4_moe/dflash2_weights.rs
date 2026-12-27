@@ -5,7 +5,6 @@
 use std::sync::Arc;
 
 use anyhow::Result;
-use onecat_ops::attention as ops_attn;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::spec as ops_spec;
 use onecat_ops::{DeviceMutPtr, DevicePtr, Event, OnecatStream, PinnedBuf, Session};
@@ -19,6 +18,7 @@ use crate::blocks::{
 };
 
 use super::linear::{pack_m8_concat, pack_m8_single};
+use super::step_rope::{RopeSpec, RopeTable};
 use super::types::{DFlash2LayerWeights, DFlash2State, Qwen4DFlash2Shared};
 
 /// Phase 1 of two-phase "All-Fixed-First, Size-KV-Last" Qwen4 DFlash2 init:
@@ -38,6 +38,7 @@ pub(super) fn init_dflash2_fixed(
     max_batch: usize,
     df_steps: usize,
     df_max_batch: usize,
+    sampling: onecat_plan::q4_sampling::Q4Sampling,
     stream: OnecatStream,
 ) -> Result<DFlash2State> {
     let df_num_layers = meta[0] as usize;
@@ -186,13 +187,16 @@ pub(super) fn init_dflash2_fixed(
         });
     }
 
-    let df_cos_sin = sess.alloc_buffer(max_pos * (df_head_dim as usize) * 4)?;
-    ops_attn::rope_init_fp64_cache(
-        DeviceMutPtr::from_buf(&df_cos_sin),
-        max_pos as i32,
-        df_head_dim,
-        df_rope_theta,
-        1.0,
+    let rope = RopeTable::load(
+        sess,
+        RopeSpec {
+            max_position: max_pos,
+            rotary_dim: df_head_dim,
+            theta: df_rope_theta,
+            yarn_factor: 1.0,
+            yarn_original: 0,
+        },
+        onecat_plan::step_rope::step_rope_switch()?,
         stream,
     )?;
 
@@ -300,6 +304,10 @@ pub(super) fn init_dflash2_fixed(
         0
     })?;
 
+    let (ctx_rope_rows, draft_rope_rows) =
+        onecat_plan::step_rope::dflash2_step_rope_rows(max_step_tokens, max_df_toks);
+    let ctx_step_rope = rope.step_rows(sess, ctx_rope_rows, stream)?;
+    let draft_step_rope = rope.step_rows(sess, draft_rope_rows, stream)?;
     let shared = Arc::new(Qwen4DFlash2Shared {
         kv_blocks: 0,
         kv_codec_kind: df_kv_codec,
@@ -323,7 +331,7 @@ pub(super) fn init_dflash2_fixed(
         hidden_norm: DevicePtr::from_raw(hidden_norm),
         final_norm: DevicePtr::from_raw(df_final_norm),
         layers: df_layers,
-        cos_sin_cache: df_cos_sin,
+        rope,
         k_caches: Vec::new(),
         v_caches: Vec::new(),
         m8_all_ctx_kv,
@@ -354,15 +362,40 @@ pub(super) fn init_dflash2_fixed(
         DEFAULT_SELECTOR_TOP_K,
         stream,
     )?;
+    if sampling.copy_wide {
+        anyhow::ensure!(
+            df_steps == 7 && df_max_batch == 4 && max_df_toks >= 16 && ctx_chunk_cap >= 16,
+            "COPY_WIDE needs scratch for the four-chat TP4 profile"
+        );
+        if rank == 0 {
+            info!("ONECAT_Q4_COPY_WIDE=1 DFlash2 greedy single-chat copy price experiment");
+        }
+    }
+    if rank == 0 && sampling.copy_drafts {
+        info!("ONECAT_Q4_COPY_DRAFTS=1 DFlash2 uses verified chat continuations");
+    }
+    if rank == 0 && sampling.split_topk {
+        info!(
+            "ONECAT_Q4_SPLIT_TOPK=1 DFlash2 TP4 exact split top 20 for bounded draws without logprobs"
+        );
+    }
+    if rank == 0 && sampling.coupled {
+        info!(
+            "ONECAT_Q4_COUPLED_DRAFTS=1 DFlash2 selector shares target draws at T=1 k=20 p=0.95 min_p=0"
+        );
+    }
     // Keyed by 2D `spec_graph_key(0, bucket, k, max_k)` so `max_bucket = 0` allows secondary k tiers.
     let graph_policy = GraphBucketPolicy::priority_eager_with_lazy(0);
     Ok(DFlash2State {
+        sampling,
         ring: None,
         shared,
         d_aux_taps,
         d_aux_cat,
         d_ctx_hidden,
         d_ctx_kv_all,
+        ctx_step_rope,
+        draft_step_rope,
         meta_slot_elems,
         d_df_meta_slab: sess.alloc_zeroed(5 * meta_slot_elems * 4, stream)?,
         h_df_meta_slab,

@@ -20,8 +20,14 @@ use crate::st_reader::RawSafetensorsStore;
 /// Classification of an external draft checkpoint validated by `--dflash2-dir`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExternalDraftKind {
-    DFlash2 { hidden_size: usize },
-    Dmtp { hidden_size: usize },
+    DFlash2 {
+        hidden_size: usize,
+        /// MLP width named by a safetensors drafter's `config.json`.
+        intermediate_size: Option<usize>,
+    },
+    Dmtp {
+        hidden_size: usize,
+    },
 }
 
 /// Summary of validated external overlays (read-only; never writes pack files or loads GPU weights).
@@ -216,7 +222,13 @@ fn validate_external_draft(
                 df.display()
             );
         }
-        return Ok(ExternalDraftKind::DFlash2 { hidden_size });
+        return Ok(ExternalDraftKind::DFlash2 {
+            hidden_size,
+            intermediate_size: match kind {
+                DFlash2SourceKind::Gguf => None,
+                DFlash2SourceKind::Safetensors => dflash2_config_intermediate_size(&canon)?,
+            },
+        });
     }
 
     if let Some(dmtp) = detect_dmtp_source(&canon)? {
@@ -297,6 +309,25 @@ fn inspect_dflash2_safetensors_hidden(canon: &Path, display_path: &Path) -> Resu
                 display_path.display()
             )
         })
+}
+
+/// `intermediate_size` of a safetensors drafter; `None` when its config does not name one (packing
+/// then reports the missing key).
+fn dflash2_config_intermediate_size(canon: &Path) -> Result<Option<usize>> {
+    let path = canon.join("config.json");
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let text =
+        fs::read_to_string(&path).with_context(|| format!("failed to read {}", path.display()))?;
+    let root: Value = serde_json::from_str(&text)
+        .with_context(|| format!("failed to parse JSON in {}", path.display()))?;
+    Ok(root
+        .get("text_config")
+        .unwrap_or(&root)
+        .get("intermediate_size")
+        .and_then(Value::as_u64)
+        .map(|v| v as usize))
 }
 
 fn detect_standalone_mtp_hidden_size(dir: &Path) -> Option<usize> {
@@ -524,6 +555,37 @@ mod tests {
         );
     }
 
+    #[test]
+    fn dflash2_drafter_width_comes_from_its_own_config() {
+        let tmp = TmpGuard::new("df_width");
+        let raw = tmp.0.join("raw");
+        fs::create_dir_all(&raw).unwrap();
+        write_min_st(
+            &raw.join("model.safetensors"),
+            &[("model.norm.weight", vec![2048])],
+        );
+        let df = tmp.0.join("df_2048");
+        write_dflash2_dir(&df, 2048);
+        fs::write(
+            df.join("config.json"),
+            serde_json::to_vec(&json!({
+                "architectures": ["Qwen3DFlash2ForCausalLM"],
+                "hidden_size": 2048, "intermediate_size": 6144, "num_hidden_layers": 5,
+                "dflash_config": {"target_layer_ids": [19, 23, 27, 31, 35]}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let ok = validate_overlays_for_source(&raw, None, Some(&df), None, None, Some(2048));
+        assert_eq!(
+            ok.unwrap().draft,
+            Some(ExternalDraftKind::DFlash2 {
+                hidden_size: 2048,
+                intermediate_size: Some(6144)
+            })
+        );
+    }
+
     fn write_dmtp_dir(dir: &Path, hidden: usize, layer_idx: usize) {
         fs::create_dir_all(dir).unwrap();
         fs::write(
@@ -630,7 +692,10 @@ mod tests {
             validate_overlays_for_source(&raw, None, Some(&df_ok), None, None, Some(3584)).unwrap();
         assert_eq!(
             ok_df.draft,
-            Some(ExternalDraftKind::DFlash2 { hidden_size: 3584 })
+            Some(ExternalDraftKind::DFlash2 {
+                hidden_size: 3584,
+                intermediate_size: None
+            })
         );
         let ok_dmtp =
             validate_overlays_for_source(&raw, None, Some(&dmtp_ok), None, None, Some(3584))

@@ -7,10 +7,10 @@ use std::ptr;
 
 use anyhow::Result;
 use onecat_sys::ffi::{
-    OnecatHc1HopDesc, OnecatHcCombineDesc, OnecatHcNormDesc, OnecatHcPack1HopDesc,
-    OnecatHcPeerPool, OnecatHcPeerReduceDesc, OnecatHcPeerUpMixDesc, OnecatMoeSigmoidTopkDesc,
-    OnecatNgramDilatedConvDesc, OnecatNgramGateDesc, OnecatRmsNormDesc, OnecatStatus, OnecatStream,
-    OnecatWideResDesc,
+    OnecatHc1HopDesc, OnecatHcCombineDesc, OnecatHcMixInPlaceDesc, OnecatHcNormDesc,
+    OnecatHcPack1HopDesc, OnecatHcPeerPool, OnecatHcPeerReduceDesc, OnecatHcPeerUpMixDesc,
+    OnecatMoeSigmoidTopkDesc, OnecatNgramDilatedConvDesc, OnecatNgramGateDesc, OnecatRmsNormDesc,
+    OnecatStatus, OnecatStream, OnecatWideResDesc,
 };
 use onecat_sys::{Comm, Session, check, ffi};
 
@@ -282,6 +282,20 @@ pub fn hc_up_mix_m8_packed(
             stream,
         )
     })?;
+    Ok(())
+}
+
+/// Down + SiLU (+ inject) and up + mix of up to 8 rows a launch, on the checkpoint's own matrices.
+#[inline]
+pub fn hc_mix_m8_in_place(desc: &OnecatHcMixInPlaceDesc, stream: OnecatStream) -> Result<()> {
+    check(unsafe { ffi::onecat_hc_mix_m8_in_place(desc, stream) })?;
+    Ok(())
+}
+
+/// The same in-place FP16 mix with coalesced loads for exactly eight rows.
+#[inline]
+pub fn hc_mix_m8_tiled(desc: &OnecatHcMixInPlaceDesc, stream: OnecatStream) -> Result<()> {
+    check(unsafe { ffi::onecat_hc_mix_m8_tiled(desc, stream) })?;
     Ok(())
 }
 

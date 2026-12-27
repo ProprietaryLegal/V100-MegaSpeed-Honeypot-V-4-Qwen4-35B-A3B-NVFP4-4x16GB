@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
-// 1Cat-vLLM 2.0.0 — Rank-lockstep collective warmup before CUDA Graph capture.
+// 1Cat-vLLM 2.0.0 — Rank-lockstep collective warmup before CUDA Graph capture, and one captured phase.
 
-use std::sync::atomic::Ordering;
+use std::sync::Barrier;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Result;
 use onecat_models::ModelRunner;
-use onecat_ops::{OnecatStream, stream_sync};
+use onecat_ops::{GraphCache, OnecatStream, stream_sync};
 
 use super::RankCtx;
 
@@ -54,4 +55,51 @@ pub(super) fn warmup(
     }
     sync_res?;
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn capture_mtp_phase(
+    runner: &mut dyn ModelRunner,
+    graph_cache: &GraphCache,
+    graph_barrier: &Barrier,
+    abort: &AtomicBool,
+    graph_key: u64,
+    timed: bool,
+    stream: OnecatStream,
+    prep: impl FnOnce(&mut dyn ModelRunner) -> Result<()>,
+    fwd: impl FnOnce(&mut dyn ModelRunner) -> Result<()>,
+) -> Result<()> {
+    let prep_res = if !abort.load(Ordering::Acquire) {
+        let res = prep(runner);
+        if res.is_err() {
+            abort.store(true, Ordering::Release);
+        }
+        res
+    } else {
+        Ok(())
+    };
+    graph_barrier.wait();
+
+    let cap_res = if !abort.load(Ordering::Acquire) {
+        let res = (|| -> Result<()> {
+            graph_cache.begin_capture(stream)?;
+            let f = fwd(runner);
+            let e = if timed {
+                graph_cache.end_capture_timed(graph_key, stream)
+            } else {
+                graph_cache.end_capture(graph_key, stream)
+            };
+            f?;
+            e?;
+            Ok(())
+        })();
+        if res.is_err() {
+            abort.store(true, Ordering::Release);
+        }
+        res
+    } else {
+        prep_res
+    };
+    graph_barrier.wait();
+    cap_res
 }

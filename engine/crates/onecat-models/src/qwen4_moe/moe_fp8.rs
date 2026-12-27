@@ -5,6 +5,7 @@
 
 use std::ptr;
 
+use crate::blocks::read_clock::Part;
 use anyhow::Result;
 use onecat_ops::moe as ops_moe;
 use onecat_ops::{
@@ -155,6 +156,7 @@ impl Qwen4ExecView<'_> {
             shared_inter: sh.shared_inter_local,
             top_k: sh.top_k,
             swiglu_limit: 0.0,
+            small_w13: sh.small_programs.w13,
         };
         (args, prepushed, wrote_rs_ipc)
     }
@@ -356,6 +358,10 @@ impl Qwen4ExecView<'_> {
                 (w13_codes, w13_scales, w2_codes, w2_scales, layout)
             };
 
+        let solo_w2 = sh.small_programs.solo_w2
+            && self.allow_global_bss_decode_kernels()
+            && num_tokens == max_q_len
+            && matches!(num_tokens, 4 | 8);
         if eff_layout == OnecatQuantLayout::ONECAT_LAYOUT_NVFP4_QPN2
             && qwen4_allow_skinny_single_pass_moe(
                 self.allow_global_bss_decode_kernels(),
@@ -380,6 +386,7 @@ impl Qwen4ExecView<'_> {
                 ws_bytes,
             );
             let weights = SkinnyMoeNvfp4Weights {
+                solo_w2,
                 w13_qcodes: eff_w13_c,
                 w13_qscales: eff_w13_s,
                 w13_gscales,
@@ -393,12 +400,18 @@ impl Qwen4ExecView<'_> {
             run_skinny_nvfp4_single_pass(&weights, &args, prepushed, stream)?;
             return Ok((true, prepushed, wrote_rs_ipc));
         }
+        anyhow::ensure!(
+            !solo_w2,
+            "ONECAT_Q4_SOLO_W2 needs the packed NVFP4 single-pass router"
+        );
 
         self.run_moe_router_topk(
             sess, &moe.gate, mlp_in_ptr, num_tokens, ws_ptr, ws_bytes, stream,
         )?;
+        self.trace.end(Part::Router, stream)?;
         let (sh_out_ptr, sh_gate_ptr) = self
             .compute_shared_expert(sess, moe, mlp_in_ptr, num_tokens, ws_ptr, ws_bytes, stream)?;
+        self.trace.end(Part::Shared, stream)?;
         let out_dst = rs_out_dst.unwrap_or_else(|| DeviceMutPtr::from_buf(&sc.d_moe_out));
         ops_moe::moe_nvfp4_grouped_forward(
             sess,
@@ -431,6 +444,7 @@ impl Qwen4ExecView<'_> {
             },
             stream,
         )?;
+        self.trace.end(Part::Experts, stream)?;
         Ok((true, false, rs_out_dst.is_some()))
     }
 }

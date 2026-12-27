@@ -56,6 +56,11 @@ inline bool w13_uses_vec4_dispatch(bool vec4_interleaved, int32_t hidden,
   return vec4_interleaved && (hidden % 256) == 0 && rows <= 512;
 }
 
+// OnecatMoeSkinnyNvfp4W13Desc::small_program covers the one-row-pass program.
+constexpr bool w13_takes_small_program(int32_t small_program, int32_t rows) {
+  return small_program == 1 && rows <= 8;
+}
+
 // The 1-kernel fused W2 path of the flagship / Flash-Next shapes; it has no
 // separate stages.
 inline bool w2_uses_fused_m8(int32_t M, int32_t H, int32_t I, int32_t tk) {

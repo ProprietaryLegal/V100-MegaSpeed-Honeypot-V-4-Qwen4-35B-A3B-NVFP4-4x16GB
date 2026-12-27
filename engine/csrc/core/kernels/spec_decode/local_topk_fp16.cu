@@ -3,7 +3,7 @@
 // 512 threads per row. The result is defined by the ranking, not by the method: the k_eff = min(K,
 // number of finite values) largest values of the row, ties by ascending index, NaN and -inf never
 // ranked; the logsumexp is summed in a fixed order (thread-strided, then the warp tree, then the
-// 16 warp sums in order), so it is the same bit for bit whatever the row holds.
+// 16 warp sums in order), so it is the same bit for bit whatever the row holds. Changed by PLI Labs in 2026.
 //
 // Method: a radix selection on the ordered 16-bit key, high byte first.
 //  1. A sample of the first kSampleSteps * kThreads elements gives a lower bound on the high byte of
@@ -346,4 +346,61 @@ OnecatStatus launch_local_topk_fp16(const OnecatLocalTopkDesc& d, cudaStream_t s
   return onecat::detail::check_cuda(cudaGetLastError(), "onecat_local_topk_fp16");
 }
 
+// The twentieth candidate of a slice outranks every omitted entry in that
+// slice, even at a tie (lower global ID first). Thus no omitted entry can
+// place in the shard's first twenty. Keep the same order in the TP merge.
+constexpr int kParts = 8, kBound = 20, kSlots = kParts * kBound;
+
+__global__ void merge_bounded_topk(const float* vals, const int32_t* ids,
+                                   int32_t width, int32_t offset, uint32_t* out) {
+  __shared__ float v[256];
+  __shared__ int32_t id[256];
+  const int tid = threadIdx.x;
+  const int64_t i = static_cast<int64_t>(blockIdx.x) * kSlots + tid;
+  const int local = tid < kSlots ? ids[i] : -1;
+  v[tid] = local >= 0 ? vals[i] : -INFINITY;
+  id[tid] = local >= 0 ? offset + (tid / kBound) * width + local : -1;
+  __syncthreads();
+  bitonic_sort_desc<float>(v, id, 256u, tid, 256);
+  out += static_cast<int64_t>(blockIdx.x) * (2 * kBound + 2);
+  if (tid < kBound) {
+    out[tid] = __float_as_uint(v[tid]);
+    out[tid + kBound] = static_cast<uint32_t>(id[tid]);
+  }
+  if (tid < 2) out[2 * kBound + tid] = __float_as_uint(-INFINITY);
+}
+
 }  // namespace onecat::sm70::topk
+
+OnecatStatus onecat_local_bounded_topk_fp16(const OnecatLocalTopkDesc* d,
+                                            void* scratch, size_t scratch_bytes,
+                                            OnecatStream stream) {
+  using namespace onecat::sm70::topk;
+  if (!d || d->num_rows <= 0 || d->num_rows > INT32_MAX / kParts ||
+      d->k != kBound || d->local_vocab_size < kSlots || d->local_vocab_size % kParts ||
+      d->vocab_offset < 0 || d->vocab_offset > INT32_MAX - d->local_vocab_size ||
+      !d->logits || d->logits_fp32 || !d->out_packed || d->out_local_lse ||
+      d->out_topk_vals || d->out_topk_ids || d->probe_token_ids || d->out_probe_vals ||
+      !scratch || scratch == d->out_packed || scratch == d->logits ||
+      scratch_bytes < static_cast<size_t>(d->num_rows) * kSlots * 2 * sizeof(uint32_t)) {
+    onecat::detail::set_last_error("onecat_local_bounded_topk_fp16: invalid shape or buffers");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  onecat::detail::ScopedDevice guard(onecat::detail::unwrap_stream_device(stream));
+  if (guard.err != cudaSuccess)
+    return onecat::detail::check_cuda(guard.err, "onecat_local_bounded_topk_fp16(dev)");
+  const cudaStream_t cu = onecat::detail::unwrap_stream(stream);
+  OnecatLocalTopkDesc slices{};
+  slices.logits = d->logits;
+  slices.num_rows = d->num_rows * kParts;
+  slices.local_vocab_size = d->local_vocab_size / kParts;
+  slices.k = kBound;
+  slices.out_topk_vals = static_cast<float*>(scratch);
+  slices.out_topk_ids = static_cast<int32_t*>(scratch) + static_cast<size_t>(d->num_rows) * kSlots;
+  const auto status = launch_local_topk_fp16(slices, cu);
+  if (status != ONECAT_OK) return status;
+  merge_bounded_topk<<<d->num_rows, 256, 0, cu>>>(
+      slices.out_topk_vals, slices.out_topk_ids, slices.local_vocab_size,
+      d->vocab_offset, d->out_packed);
+  return onecat::detail::check_cuda(cudaGetLastError(), "onecat_local_bounded_topk_fp16");
+}

@@ -479,6 +479,7 @@ impl ContinuousScheduler {
             ((prompt_len as i32) + spec.req.mrope_position_delta).max(0)
         };
         let mut seq = ActiveSequence {
+            chat_copy: self.chat_index(&spec.req, 0, prompt_len),
             req: spec.req,
             gdn_slot: state_slot,
             mtp_slot: -1,

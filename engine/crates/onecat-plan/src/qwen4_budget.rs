@@ -11,12 +11,17 @@ use crate::compute_dynamic_prefix_gdn_slots_plan;
 use crate::config::EngineConfig;
 use crate::lane_policy::LanePolicy;
 use crate::model_config::{ModelConfig, QuantScheme};
+use crate::q4_links::{has_hc_1hop, step_shape};
 use crate::qsa_index::{QSA_INDEX_DIM, QsaIndexMode};
+use crate::step_rope::{Qwen4RopeSizes, qwen4_rope_bytes, step_rope_switched_on};
 
 use super::vram_budget::{
     CachePolicy, CandidateEval, GIB, MIB, TIGHT_POST_BASE_BYTES, bytes_per_linear_param,
     estimate_dcp_scratch_bytes, gdn_slot_bytes_per_rank, target_min_kv_bytes,
 };
+
+/// MLP width of the published Qwen4 DFlash2 drafters, for one that does not name its own.
+const DFLASH2_INTERMEDIATE_SIZE: usize = 6144;
 
 /// Exact pre-load mirror of `onecat_models::qwen4_moe::buffers::compute_qwen4_kv_budget` +
 /// `PrefillLanePlan::resolve_for_plan`, using exact `rank0.1cw` `arena_bytes` when available.
@@ -38,7 +43,7 @@ pub(crate) fn evaluate_qwen4_single(
     let requested_bytes = ((total_vram_bytes as f64) * f64::from(config.gpu_memory_util)) as u64;
     let tp = config.tp_size.max(1);
     let num_gdn_layers = model_cfg.num_gdn_layers();
-    let num_kv_layers = model_cfg.num_kv_layers().div_ceil(config.pp_size.max(1));
+    let num_kv_layers = model_cfg.num_kv_layers(); // PP4 passes just the stage's layer slice.
     let has_qsa_indexer = model_cfg.has_qsa_indexer(pack_probe);
     let has_dflash2 = spec_policy == SpecAccelPolicy::DFlash2Parallel && mtp_steps > 0;
     let has_vision = pack_probe.map_or(
@@ -65,9 +70,13 @@ pub(crate) fn evaluate_qwen4_single(
         let q_dim = (model_cfg.num_attention_heads / tp).max(1) * model_cfg.head_dim;
         let kv_dim = (model_cfg.num_key_value_heads / tp).max(1) * model_cfg.head_dim;
         let idx_dim = if has_qsa_indexer { 256 } else { 0 };
-        let attn_m8 = (num_gdn_layers as u64) * (((gdn_qkv + 2 * gdn_v) * h + 128 * 1024) as u64)
-            + (num_kv_layers as u64)
-                * (((3 * q_dim + 2 * kv_dim + idx_dim) * h + 128 * 1024) as u64);
+        let packs = |n: usize, rows: usize| (n as u64) * ((rows * h + 128 * 1024) as u64);
+        let attn_m8 = if config.pp_size == 4 {
+            crate::qwen4_pp::projection_bytes(num_gdn_layers, num_kv_layers)
+        } else {
+            packs(num_gdn_layers, gdn_qkv + 2 * gdn_v)
+                + packs(num_kv_layers, 3 * q_dim + 2 * kv_dim + idx_dim)
+        };
         let sw_pack =
             ((num_kv_layers + num_gdn_layers) as u64) * ((4 / tp).clamp(1, 4) as u64) * MIB;
         let safety = if total_vram_bytes > 0 && total_vram_bytes < 24 * GIB {
@@ -80,20 +89,34 @@ pub(crate) fn evaluate_qwen4_single(
             .saturating_add(sw_pack)
             .saturating_add((350 + 280) * MIB + safety)
     };
+    let max_batch = config.max_concurrency.max(1);
+    let (max_step_tokens, spec_max_batch) =
+        step_shape(max_batch, prefill_chunk, mtp_steps, total_vram_bytes);
+    // Target and draft rotary tables or just one step with ONECAT_Q4_STEP_ROPE.
+    let rope_sizes = Qwen4RopeSizes {
+        rotary_dim: (model_cfg.head_dim / 4).max(64),
+        df_head_dim,
+        max_step_tokens,
+        max_draft_tokens: spec_max_batch * (mtp_steps + 1),
+        has_vision,
+    };
     let ctx_aux_reserve = |ctx_tokens: usize| -> u64 {
-        let extra_aux =
-            crate::post_kv_aux_headroom_bytes(ctx_tokens, df_head_dim, has_vision) as u64;
-        // Target 1D RoPE table (`[ctx, rotary_dim]` FP32, rotary_dim = head_dim / 4 = 64).
-        let rotary_dim = (model_cfg.head_dim / 4).max(64) as u64;
-        let target_rope = (ctx_tokens.max(4096) as u64)
-            .saturating_mul(rotary_dim)
-            .saturating_mul(4);
-        extra_aux.saturating_add(target_rope)
+        let vision = crate::post_kv_aux_headroom_bytes(ctx_tokens, None, has_vision);
+        vision.saturating_add(qwen4_rope_bytes(
+            step_rope_switched_on(),
+            ctx_tokens,
+            &rope_sizes,
+        )) as u64
     };
     let eval_with_ctx = |ctx_for_aux: usize| -> CandidateEval {
         let physical_cap = free_vram_bytes
             .saturating_sub(base_post_kv_reserve.saturating_add(ctx_aux_reserve(ctx_for_aux)));
-        let usable_vram_bytes = requested_bytes.min(physical_cap);
+        // Local PP holds the live utilization floor *after* fixed allocations.
+        let usable_vram_bytes = if config.pp_size == 4 {
+            physical_cap.saturating_sub(total_vram_bytes.saturating_sub(requested_bytes))
+        } else {
+            requested_bytes.min(physical_cap)
+        };
         evaluate_qwen4_single_with_usable(
             config,
             model_cfg,
@@ -169,7 +192,7 @@ fn evaluate_qwen4_single_with_usable(
         model_cfg.num_experts >= 512 || model_cfg.has_qsa_layers(),
         |p| p.use_hc,
     );
-    let mtp_kv_layers = if mtp_steps == 0 || has_dflash2 {
+    let mtp_kv_layers = if mtp_steps == 0 || has_dflash2 || config.pp_size == 4 {
         0
     } else if let Some(p) = pack_probe
         && p.mtp_kv_layers > 0
@@ -185,17 +208,9 @@ fn evaluate_qwen4_single_with_usable(
     };
 
     let max_batch = config.max_concurrency.max(1);
-    let spec_batch_cap = if total_vram_bytes >= 24 * GIB { 64 } else { 32 };
-    let spec_max_batch = if mtp_steps > 0 {
-        max_batch.clamp(1, spec_batch_cap)
-    } else {
-        0
-    };
+    let (max_step_tokens, spec_max_batch) =
+        step_shape(max_batch, prefill_chunk, mtp_steps, total_vram_bytes);
     let spec_rbuf_nmax = spec_max_batch.max(1);
-    let max_step_tokens = prefill_chunk
-        .max(max_batch)
-        .max(spec_max_batch * (mtp_steps + 1))
-        .max(256);
 
     let gdn_k_local = model_cfg.linear_num_key_heads / tp;
     let gdn_v_local = model_cfg.linear_num_value_heads / tp;
@@ -211,9 +226,9 @@ fn evaluate_qwen4_single_with_usable(
         && mtp_steps < 8
         && spec_rbuf_nmax * gdn_v_local <= 4096;
     let replay_bytes: u64 = if replay_eligible {
-        let rbuf_layer =
-            2 * spec_rbuf_nmax * 8 * (gdn_k_local * 128 + gdn_v_local * 128 + gdn_v_local * 2) * 4;
-        let chist_layer = 2 * spec_rbuf_nmax * 8 * gdn_qkv_local * 2;
+        let rows = 2 * spec_rbuf_nmax * if lane_policy.copy_wide { 16 } else { 8 };
+        let rbuf_layer = rows * (gdn_k_local * 128 + gdn_v_local * 128 + gdn_v_local * 2) * 4;
+        let chist_layer = rows * gdn_qkv_local * 2;
         (num_gdn_layers as u64).saturating_mul((rbuf_layer + chist_layer) as u64)
     } else {
         0
@@ -230,14 +245,13 @@ fn evaluate_qwen4_single_with_usable(
         config,
         model_cfg,
         dcp_size,
-        lane_policy.nvlink_full_mesh,
+        lane_policy,
         total_vram_bytes,
         max_step_tokens,
         max_batch,
-        mtp_steps,
+        spec_budget,
         spec_rbuf_nmax,
         use_hc,
-        has_dflash2,
         num_kv_layers,
         num_gdn_layers,
         pack_probe,
@@ -518,7 +532,10 @@ fn estimate_qwen4_weights_bytes(
         0.0
     };
     let dflash2_bytes = if has_dflash2 {
-        let df_layers = 5.0 * (full_params + 3.0 * h * (model_cfg.intermediate_size as f64));
+        let df_inter = model_cfg
+            .dflash2_intermediate_size
+            .unwrap_or(DFLASH2_INTERMEDIATE_SIZE);
+        let df_layers = 5.0 * (full_params + 3.0 * h * (df_inter as f64));
         (df_layers / tp) * 2.0 + 192.0 * (MIB as f64)
     } else {
         0.0
@@ -539,18 +556,19 @@ fn estimate_qwen4_scratch_bytes(
     config: &EngineConfig,
     model_cfg: &ModelConfig,
     dcp_size: usize,
-    nvlink_full_mesh: bool,
+    lane_policy: LanePolicy,
     total_vram_bytes: u64,
     max_step_tokens: usize,
     max_batch: usize,
-    spec_steps: usize,
+    spec_budget: (SpecAccelPolicy, usize),
     spec_rbuf_nmax: usize,
     use_hc: bool,
-    has_dflash2: bool,
     num_kv_layers: usize,
     num_gdn_layers: usize,
     pack_probe: Option<OnecwPackProbe>,
 ) -> u64 {
+    let (policy, spec_steps) = spec_budget;
+    let has_dflash2 = policy == SpecAccelPolicy::DFlash2Parallel && spec_steps > 0;
     let tp = config.tp_size.max(1);
     let h = model_cfg.hidden_size;
     let top_k = model_cfg.num_experts_per_tok.max(1);
@@ -574,13 +592,10 @@ fn estimate_qwen4_scratch_bytes(
         * 2;
     let max_logit_rows = max_batch.max(spec_rbuf_nmax * (spec_steps + 1)).max(1);
     let logits_bytes = (max_logit_rows as u64) * (model_cfg.vocab_size as u64) * 4;
-    let hot_lm_bytes = if spec_steps > 0 {
-        let local_v = (model_cfg.vocab_size / tp) as u64;
-        if h == 2560 {
-            (local_v * (h as u64) * 3) / 2
-        } else {
-            local_v * (h as u64) * 2
-        }
+    let hot_lm_bytes = if spec_steps > 0 && (config.pp_size == 1 || has_dflash2) {
+        let has_selector =
+            has_dflash2 && pack_probe.is_some_and(|p| p.drafters.has_dflash2_selector);
+        crate::head_copies::draft_head_budget(model_cfg.vocab_size / tp, h, has_selector)
     } else {
         0
     };
@@ -588,12 +603,15 @@ fn estimate_qwen4_scratch_bytes(
         estimate_dcp_scratch_bytes(tp, dcp_size, max_step_tokens, local_q, model_cfg.head_dim);
     let total_layers = (num_kv_layers + num_gdn_layers) as u64;
     let moe_router_pack_bytes = total_layers * MIB;
-    let use_hc_1hop = tp == 4 && nvlink_full_mesh;
+    let q4_links = lane_policy.links(tp, model_cfg, pack_probe, spec_budget);
+    let use_hc_1hop = has_hc_1hop(tp, lane_policy.nvlink_full_mesh);
     let skip_optional_hc_m8 = !use_hc_1hop && total_vram_bytes > 0 && total_vram_bytes < 24 * GIB;
-    let hc_m8_pack_bytes = if use_hc {
+    let hc_m8_pack_bytes = if config.pp_size == 4 {
+        crate::qwen4_pp::extra_workspace(config, total_layers, max_step_tokens)
+    } else if use_hc {
         if use_hc_1hop {
             ((2 * total_layers + 3) * (((h * h) as u64) / 2 + 32 * 1024)).min(512 * MIB)
-        } else if skip_optional_hc_m8 {
+        } else if skip_optional_hc_m8 || q4_links.hc_in_place {
             0
         } else {
             let lowrank = if h >= 2560 { 320u64 } else { 256u64 };
@@ -604,12 +622,14 @@ fn estimate_qwen4_scratch_bytes(
     };
     let df_aux_pack_bytes = if has_dflash2 { 384 * MIB } else { 0 };
     let spec_multitier_graph_headroom = if spec_steps > 1 { 48 * MIB } else { 0 };
-    let runtime_graph_headroom = if has_dflash2 {
-        if max_batch <= 4 { 288 * MIB } else { 384 * MIB }
-    } else {
-        256 * MIB
-    } + spec_multitier_graph_headroom;
-
+    let runtime_graph_headroom = match (has_dflash2, max_batch) {
+        (false, _) => 256,
+        (true, 0..=4) => 288,
+        _ => 384,
+    } * MIB
+        + spec_multitier_graph_headroom
+        + u64::from(lane_policy.copy_wide) * crate::q4_sampling::WIDE_GRAPH_BYTES as u64;
+    let link_rows = q4_links.reservation_rows(max_step_tokens, spec_rbuf_nmax, h);
     workspace_bytes
         + act_bytes
         + logits_bytes
@@ -619,6 +639,8 @@ fn estimate_qwen4_scratch_bytes(
         + hc_m8_pack_bytes
         + df_aux_pack_bytes
         + runtime_graph_headroom
+        + crate::switches::clock_reserve_bytes(lane_policy.reserve_clock, tp) as u64
+        + q4_links.stage_bytes(tp, link_rows, h) as u64
 }
 
 fn estimate_moe_prepack_ws(
@@ -666,7 +688,36 @@ mod tests {
 
     use crate::{EngineConfig, KvCodecKind, ModelConfig, SM70ExecutionPlan};
 
-    use super::{GIB, MIB};
+    use super::{GIB, MIB, estimate_qwen4_weights_bytes};
+
+    /// The drafter's MLP counts with its own width: 5 layers x 3 matrices x 2,048 x 6,144 in FP16,
+    /// a quarter a card, plus the 3 % the estimate adds.
+    #[test]
+    fn drafter_weights_are_estimated_with_the_drafter_width() {
+        let mut model = ModelConfig::from_json_value(&json!({
+            "architectures": ["Qwen4MoeForConditionalGeneration"],
+            "text_config": {
+                "model_type": "qwen4_moe_text", "vocab_size": 248320, "hidden_size": 2048,
+                "num_hidden_layers": 40, "num_attention_heads": 16, "num_key_value_heads": 2,
+                "head_dim": 256, "num_experts": 256, "num_experts_per_tok": 8,
+                "moe_intermediate_size": 512, "shared_expert_intermediate_size": 512
+            }
+        }))
+        .unwrap();
+        let cfg = EngineConfig {
+            tp_size: 4,
+            ..EngineConfig::default()
+        };
+        let mut weights = |inter: Option<usize>| {
+            model.dflash2_intermediate_size = inter;
+            estimate_qwen4_weights_bytes(&cfg, &model, true, 0, true) as f64
+        };
+        let expected = 5.0 * 3.0 * 2048.0 * 6144.0 * 2.0 / 4.0 * 1.03;
+        assert!((weights(Some(6144)) - weights(Some(0)) - expected).abs() < 2.0);
+        // A drafter whose width nobody names (GGUF, or a config without the key) counts as the
+        // published ones are, not with the 512 columns of the target's experts.
+        assert!((weights(None) - weights(Some(0)) - expected).abs() < 2.0);
+    }
 
     #[test]
     fn qwen4_35b_tp1_int8_on_32gb_reserves_post_kv_headroom_and_rope_fixed_point() {

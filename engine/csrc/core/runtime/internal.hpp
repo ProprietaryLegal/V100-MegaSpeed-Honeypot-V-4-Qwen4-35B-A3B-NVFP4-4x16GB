@@ -115,6 +115,7 @@ void free_to_host(OnecatStreamImpl& s) noexcept;
 // One-time init check for ONECAT_DISABLE_NVLINK=1 (simulates PCIe-only topology
 // on NVLink hardware and provides an explicit escape hatch on flaky PCIe/ACS hosts).
 bool is_nvlink_disabled_by_env() noexcept;
+bool is_peer_only_by_env() noexcept;
 
 // RAII device switcher so multi-GPU calls on one host thread never leak device
 // state.

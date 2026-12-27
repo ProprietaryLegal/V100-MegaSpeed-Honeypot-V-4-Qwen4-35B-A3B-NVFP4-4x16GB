@@ -1133,7 +1133,8 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
   // by 4 NVLink bridges i<->i^4), route strictly over NVLink via bridge8.
   const bool nvlink_allowed = !onecat::detail::is_nvlink_disabled_by_env();
   bool all_p2p = nvlink_allowed;
-  bool native_atomic_mesh = nvlink_allowed;
+  const bool peer_only = onecat::detail::is_peer_only_by_env();
+  bool native_atomic_mesh = nvlink_allowed && !peer_only;
   bool nvlink_mat[onecat::comm::kMaxP2PRanks][onecat::comm::kMaxP2PRanks] = {};
   for (int32_t i = 0; i < world_size && nvlink_allowed; ++i) {
     for (int32_t j = 0; j < world_size; ++j) {
@@ -1151,7 +1152,7 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
         continue;
       }
       if (can_access == 0) all_p2p = false;
-      const bool nvl = (can_access != 0 && native_atomic != 0);
+      const bool nvl = (can_access != 0 && native_atomic != 0 && !peer_only);
       nvlink_mat[i][j] = nvl;
       native_atomic_mesh &= nvl;
     }
@@ -1211,8 +1212,8 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
   if (all_p2p && !native_atomic_mesh) {
     std::fprintf(stderr,
                  "[1cat-comm] TP=%d using verified direct PCIe P2P collectives "
-                 "(NVLink fast paths disabled)\n",
-                 world_size);
+                 "(NVLink fast paths disabled%s)\n",
+                 world_size, peer_only ? " by ONECAT_Q4_PEER_ONLY; the bytes may still cross NVLink" : "");
   } else if (!all_p2p && !dual_island_p2p) {
     bool all_can_map = true;
     for (int32_t r = 0; r < world_size; ++r) {
@@ -1240,6 +1241,9 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
   group->all_p2p = all_p2p;
   group->dual_island_p2p = dual_island_p2p;
   group->host_mapped = host_mapped;
+  const OnecatStatus route_st =
+      onecat::comm::announce_route(*group, native_atomic_mesh, peer_only);
+  if (route_st != ONECAT_OK) return route_st;
   // Only device collectives poll the abort word, once per kSpinAbortCheckEvery
   // misses, so a host-run group gets none. The others can map it: host-mapped
   // checked CanMapHostMemory above, peer access implies unified addressing.

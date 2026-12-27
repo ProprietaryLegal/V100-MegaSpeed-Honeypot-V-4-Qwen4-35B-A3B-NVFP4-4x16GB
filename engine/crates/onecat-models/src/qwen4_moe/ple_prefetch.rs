@@ -254,6 +254,35 @@ pub(super) fn decode_ple_rows_parallel(
     });
 }
 
+/// Share the ranks' exact mapping. The clock observes its lock flag without
+/// waiting in the request path or walking the page tables.
+pub fn round_clock_for_pack(
+    pack_dir: &Path,
+    plan: &onecat_plan::SM70ExecutionPlan,
+) -> anyhow::Result<crate::blocks::round_clock::RoundClock> {
+    crate::blocks::round_clock::RoundClock::new(
+        clock_table(pack_dir)?,
+        plan.tp_size,
+        plan.mtp_steps,
+    )
+}
+
+pub fn read_clock_for_pack(
+    pack_dir: &Path,
+    mode: onecat_plan::switches::ReadMode,
+) -> anyhow::Result<crate::blocks::read_clock::ReadClock> {
+    Ok(crate::blocks::read_clock::ReadClock::new(
+        mode,
+        clock_table(pack_dir)?,
+    ))
+}
+
+fn clock_table(pack_dir: &Path) -> anyhow::Result<std::sync::Arc<MmapReadOnly>> {
+    let path = resolve_ple_bin_path(pack_dir)
+        .ok_or_else(|| anyhow::anyhow!("clock requires a PLE table in {}", pack_dir.display()))?;
+    super::ple_lock::open_shared_table(&path)
+}
+
 fn resolve_ple_bin_path(pack_dir: &Path) -> Option<PathBuf> {
     if let Ok(meta) = fs::read_to_string(pack_dir.join("ple_meta.json"))
         && let Ok(val) = serde_json::from_str::<serde_json::Value>(&meta)

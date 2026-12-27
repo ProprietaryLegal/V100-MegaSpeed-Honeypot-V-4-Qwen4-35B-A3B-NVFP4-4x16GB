@@ -172,7 +172,7 @@ impl Qwen4PrefillLaneRunner {
             None
         };
 
-        let d_embed_local_ids = if shared.vocab_embed.is_sharded() {
+        let d_embed_local_ids = if shared.words()?.is_sharded() {
             Some(lane_sess.alloc_zeroed(alloc_tokens * 4, stream)?)
         } else {
             None
@@ -196,6 +196,7 @@ impl Qwen4PrefillLaneRunner {
                 df,
                 alloc_tokens,
                 alloc_tokens.min(1024),
+                stream,
             )?),
             None => None,
         };
@@ -245,6 +246,7 @@ impl Qwen4PrefillLaneRunner {
     #[inline]
     fn exec_view(&self) -> Qwen4ExecView<'_> {
         Qwen4ExecView {
+            trace: Default::default(),
             shared: &self.shared,
             scratch: &self.scratch,
             tiered_scratch: self.tiered_scratch.as_ref(),
@@ -352,6 +354,7 @@ impl PrefillLaneRunner for Qwen4PrefillLaneRunner {
                 stream,
                 sess.copy_stream(),
                 true,
+                Default::default(),
             )?;
         }
 
@@ -440,6 +443,7 @@ impl PrefillLaneRunner for Qwen4PrefillLaneRunner {
             dims.max_q_len,
             dims.max_kv_len,
             dims.max_blocks_per_seq,
+            None,
             None,
             stream,
         )?;

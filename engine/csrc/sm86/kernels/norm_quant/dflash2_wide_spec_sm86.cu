@@ -903,3 +903,10 @@ extern "C" OnecatStatus onecat_spec_selector_score_and_walk_greedy(
       desc->anchor_stride);
   return check_kernel_launch("spec_selector_score_walk_sm86");
 }
+
+// This fused backend computes only the greedy predecessor's edges.
+extern "C" OnecatStatus onecat_spec_selector_score_and_walk_cdf(
+    const OnecatSpecSelectorDesc*, const float*, OnecatStream) {
+  onecat::detail::set_last_error("selector CDF walk requires all predecessor edges");
+  return ONECAT_ERR_UNSUPPORTED;
+}

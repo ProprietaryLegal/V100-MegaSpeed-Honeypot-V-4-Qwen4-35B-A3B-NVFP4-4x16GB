@@ -90,6 +90,36 @@ pub struct DraftSamplingSpec {
     pub top_k: i32,
     pub min_p: f32,
     pub seed: u64,
+    /// Original request seed, before mixing in the current output position.
+    pub request_seed: u64,
+}
+
+impl DraftSamplingSpec {
+    pub const SEED_STEP_MIX: u64 = 0x9E37_79B9_7F4A_7C15;
+
+    /// First Philox4x32-10 lane at counter zero, as in tp_merge_topk_and_sample_kernel.
+    /// Only the selector consumes this copy. The verifier reproduces the same
+    /// random bits and samples from its own fully filtered logits.
+    pub fn target_uniform(self, step: usize) -> f32 {
+        let offset = (self.seed ^ self.request_seed)
+            .wrapping_add((step as u64).wrapping_mul(Self::SEED_STEP_MIX));
+        let key = self.request_seed ^ offset;
+        let (mut lo, mut hi) = (key as u32, (key >> 32) as u32);
+        let mut c = [0_u32; 4];
+        for _ in 0..10 {
+            let a = 0xd251_1f53 * u64::from(c[0]);
+            let b = 0xcd9e_8d57 * u64::from(c[2]);
+            c = [
+                (b >> 32) as u32 ^ c[1] ^ lo,
+                b as u32,
+                (a >> 32) as u32 ^ c[3] ^ hi,
+                a as u32,
+            ];
+            lo = lo.wrapping_add(0x9e37_79b9);
+            hi = hi.wrapping_add(0xbb67_ae85);
+        }
+        ((c[0] >> 9) as f32 + 0.5) / 8_388_608.0
+    }
 }
 
 /// Sparse Top-K normalized draft distribution `q(v)` returned alongside stochastic draft tokens
@@ -107,9 +137,18 @@ pub struct DraftTopKDist {
     pub top_k: usize,
 }
 
+/// A complete proposal for one scheduler row. Copied IDs still need target verification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopyDraft {
+    pub row: usize,
+    pub ids: Vec<i32>,
+}
+
 /// Host-side descriptor for one MTP k-step speculative draft + target verify round.
 #[derive(Debug, Clone)]
 pub struct MtpRoundInput {
+    /// Shared by the coordinator and the four ranks only on a timed request.
+    pub clock: Option<std::sync::Arc<crate::blocks::round_clock::Ticket>>,
     pub num_seqs: i32,
     pub mtp_steps: i32,
     /// Last already-accepted token per sequence (`[num_seqs]`, target verify token 0).
@@ -137,6 +176,8 @@ pub struct MtpRoundInput {
     /// Optional per-sequence sampling spec (`[num_seqs]`) for lossless stochastic draft proposal `q`.
     /// Empty for pure-greedy rounds (zero overhead).
     pub draft_sampling: Vec<DraftSamplingSpec>,
+    /// Sparse overrides in strictly increasing live row order. Empty on the ordinary path.
+    pub copy_drafts: Vec<CopyDraft>,
 }
 
 /// Host-side descriptor for post-verify MTP KV & hidden-state sync.

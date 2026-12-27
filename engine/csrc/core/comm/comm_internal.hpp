@@ -56,6 +56,19 @@ OnecatStatus p2p_copy_path_route(OnecatComm comm, size_t bytes,
 OnecatStatus p2p_all_reduce_host_copy(OnecatComm comm, const void* send_buf,
                                       void* recv_buf, size_t count,
                                       OnecatDtype dtype, OnecatStream stream);
+// Logs how the cards of a new group reach each other. An error when ONECAT_Q4_PEER_ONLY is set and
+// they do not reach each other directly.
+OnecatStatus announce_route(const P2PGroup& group, bool native_atomic_mesh, bool peer_only);
+// Scatter mode (`onecat_comm_set_copy_scatter`): whether a call has the size and shape for it, and
+// whether it runs there (never inside a graph capture).
+bool p2p_copy_scatter_takes_reduce(OnecatComm comm, const void* send, const void* recv,
+                                   size_t slice_elems, size_t count, OnecatDtype dtype);
+bool p2p_copy_scatter_takes_gather(OnecatComm comm, size_t slice_bytes);
+OnecatStatus p2p_copy_scatter_route(OnecatComm comm, OnecatStream stream, bool wanted, bool* take);
+OnecatStatus p2p_copy_reduce_scatter(OnecatComm comm, const void* send, void* recv,
+                                     size_t slice_elems, size_t count, OnecatStream stream);
+OnecatStatus p2p_copy_all_gather(OnecatComm comm, const void* send, void* recv,
+                                 size_t slice_bytes, size_t count_bytes, OnecatStream stream);
 
 OnecatStatus p2p_broadcast(OnecatComm comm, void* buf, size_t nbytes,
                            int32_t root_rank, OnecatStream stream);

@@ -413,6 +413,56 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         offset_of!(ffi::OnecatP2pArConvRmsNormDesc, eps),
     ),
     (
+        "OnecatRopeStepRowsDesc",
+        None,
+        size_of::<ffi::OnecatRopeStepRowsDesc>(),
+    ),
+    (
+        "OnecatRopeStepRowsDesc",
+        Some("rows"),
+        offset_of!(ffi::OnecatRopeStepRowsDesc, rows),
+    ),
+    (
+        "OnecatRopeStepRowsDesc",
+        Some("positions"),
+        offset_of!(ffi::OnecatRopeStepRowsDesc, positions),
+    ),
+    (
+        "OnecatRopeStepRowsDesc",
+        Some("num_rows"),
+        offset_of!(ffi::OnecatRopeStepRowsDesc, num_rows),
+    ),
+    (
+        "OnecatRopeStepRowsDesc",
+        Some("position_offset"),
+        offset_of!(ffi::OnecatRopeStepRowsDesc, position_offset),
+    ),
+    (
+        "OnecatRopeStepRowsDesc",
+        Some("max_position"),
+        offset_of!(ffi::OnecatRopeStepRowsDesc, max_position),
+    ),
+    (
+        "OnecatRopeStepRowsDesc",
+        Some("rotary_dim"),
+        offset_of!(ffi::OnecatRopeStepRowsDesc, rotary_dim),
+    ),
+    (
+        "OnecatRopeStepRowsDesc",
+        Some("rope_theta"),
+        offset_of!(ffi::OnecatRopeStepRowsDesc, rope_theta),
+    ),
+    (
+        "OnecatRopeStepRowsDesc",
+        Some("yarn_factor"),
+        offset_of!(ffi::OnecatRopeStepRowsDesc, yarn_factor),
+    ),
+    (
+        "OnecatRopeStepRowsDesc",
+        Some("yarn_original_max_position"),
+        offset_of!(ffi::OnecatRopeStepRowsDesc, yarn_original_max_position),
+    ),
+    (
         "OnecatQkNormRopeKvDesc",
         None,
         size_of::<ffi::OnecatQkNormRopeKvDesc>(),
@@ -1108,6 +1158,16 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         offset_of!(ffi::OnecatQsaPreIndexDesc, idx_shard_count),
     ),
     (
+        "OnecatQsaPreIndexDesc",
+        Some("idx_q_rope"),
+        offset_of!(ffi::OnecatQsaPreIndexDesc, idx_q_rope),
+    ),
+    (
+        "OnecatQsaPreIndexDesc",
+        Some("idx_k_rope"),
+        offset_of!(ffi::OnecatQsaPreIndexDesc, idx_k_rope),
+    ),
+    (
         "OnecatQsaTopkPagesDesc",
         None,
         size_of::<ffi::OnecatQsaTopkPagesDesc>(),
@@ -1541,6 +1601,16 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         "OnecatQsaFusedPrepDesc",
         Some("rope_positions"),
         offset_of!(ffi::OnecatQsaFusedPrepDesc, rope_positions),
+    ),
+    (
+        "OnecatQsaFusedPrepDesc",
+        Some("idx_q_rope"),
+        offset_of!(ffi::OnecatQsaFusedPrepDesc, idx_q_rope),
+    ),
+    (
+        "OnecatQsaFusedPrepDesc",
+        Some("idx_k_rope"),
+        offset_of!(ffi::OnecatQsaFusedPrepDesc, idx_k_rope),
     ),
     (
         "OnecatQsaShardSelectDesc",
@@ -4888,6 +4958,11 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         offset_of!(ffi::OnecatMoeSkinnyNvfp4W13Desc, vec4_interleaved),
     ),
     (
+        "OnecatMoeSkinnyNvfp4W13Desc",
+        Some("small_program"),
+        offset_of!(ffi::OnecatMoeSkinnyNvfp4W13Desc, small_program),
+    ),
+    (
         "OnecatMoeSkinnyNvfp4W2Desc",
         None,
         size_of::<ffi::OnecatMoeSkinnyNvfp4W2Desc>(),
@@ -5744,6 +5819,51 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         offset_of!(ffi::OnecatConcat5WayDesc, cols_per_src),
     ),
     (
+        "OnecatHcMixInPlaceDesc",
+        None,
+        size_of::<ffi::OnecatHcMixInPlaceDesc>(),
+    ),
+    (
+        "OnecatHcMixInPlaceDesc",
+        Some("x_normed"),
+        offset_of!(ffi::OnecatHcMixInPlaceDesc, x_normed),
+    ),
+    (
+        "OnecatHcMixInPlaceDesc",
+        Some("w_down"),
+        offset_of!(ffi::OnecatHcMixInPlaceDesc, w_down),
+    ),
+    (
+        "OnecatHcMixInPlaceDesc",
+        Some("w_inj"),
+        offset_of!(ffi::OnecatHcMixInPlaceDesc, w_inj),
+    ),
+    (
+        "OnecatHcMixInPlaceDesc",
+        Some("w_up"),
+        offset_of!(ffi::OnecatHcMixInPlaceDesc, w_up),
+    ),
+    (
+        "OnecatHcMixInPlaceDesc",
+        Some("out_lora"),
+        offset_of!(ffi::OnecatHcMixInPlaceDesc, out_lora),
+    ),
+    (
+        "OnecatHcMixInPlaceDesc",
+        Some("out_inj"),
+        offset_of!(ffi::OnecatHcMixInPlaceDesc, out_inj),
+    ),
+    (
+        "OnecatHcMixInPlaceDesc",
+        Some("out_hidden"),
+        offset_of!(ffi::OnecatHcMixInPlaceDesc, out_hidden),
+    ),
+    (
+        "OnecatHcMixInPlaceDesc",
+        Some("num_tokens"),
+        offset_of!(ffi::OnecatHcMixInPlaceDesc, num_tokens),
+    ),
+    (
         "OnecatHcPack1HopDesc",
         None,
         size_of::<ffi::OnecatHcPack1HopDesc>(),
@@ -5908,6 +6028,11 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         "OnecatHc1HopDesc",
         Some("eps"),
         offset_of!(ffi::OnecatHc1HopDesc, eps),
+    ),
+    (
+        "OnecatHc1HopDesc",
+        Some("small_program"),
+        offset_of!(ffi::OnecatHc1HopDesc, small_program),
     ),
     (
         "OnecatHcMixesDesc",
@@ -7579,6 +7704,11 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         "OnecatGdnVerify3In1Desc",
         Some("gemma_norm"),
         offset_of!(ffi::OnecatGdnVerify3In1Desc, gemma_norm),
+    ),
+    (
+        "OnecatGdnVerify3In1Desc",
+        Some("small_program"),
+        offset_of!(ffi::OnecatGdnVerify3In1Desc, small_program),
     ),
     (
         "OnecatVisionPatchifyDesc",

@@ -139,6 +139,8 @@ fn single_node_scheduler(model_cfg: &ModelConfig, num_prefix_slots: usize) -> Co
         spec_dynamic: false,
         configured_mtp_steps: 0,
         uses_ngram_drafter: false,
+        copy_drafts: false,
+        copy_wide: false,
         tp_size: 1,
         dcp_size: 1,
         eos_token_ids: vec![EOS],

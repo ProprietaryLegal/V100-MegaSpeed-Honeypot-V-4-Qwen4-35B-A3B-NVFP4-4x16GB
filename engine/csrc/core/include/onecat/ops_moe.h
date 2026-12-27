@@ -388,6 +388,8 @@ typedef struct OnecatMoeSkinnyNvfp4W13Desc {
   int32_t top_k;
   float swiglu_limit;          // <= 0 disables clamp
   bool vec4_interleaved;       // true = VEC4 gate+up interleaved layout
+  int32_t small_program;       // 1: <= 8 rows of the VEC4 layout run the rolled
+                               // program (the same bytes out)
 } OnecatMoeSkinnyNvfp4W13Desc;
 
 OnecatStatus onecat_moe_skinny_nvfp4_w13_swiglu(
@@ -422,6 +424,11 @@ typedef struct OnecatMoeSkinnyNvfp4W2Desc {
 } OnecatMoeSkinnyNvfp4W2Desc;
 
 OnecatStatus onecat_moe_skinny_nvfp4_w2(
+    const OnecatMoeSkinnyNvfp4W2Desc* desc, OnecatStream stream);
+
+// Caller supplies a top-8 plan with distinct choices per row, 4 or 8 rows,
+// VEC4 weights, 256 experts, H=2048, I=512, shared expert and full workspace.
+OnecatStatus onecat_moe_skinny_nvfp4_w2_solo(
     const OnecatMoeSkinnyNvfp4W2Desc* desc, OnecatStream stream);
 
 typedef struct OnecatMoeNvfp4GroupedDesc {

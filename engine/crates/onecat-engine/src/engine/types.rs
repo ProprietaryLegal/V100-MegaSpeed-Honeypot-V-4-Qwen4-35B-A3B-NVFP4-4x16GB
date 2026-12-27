@@ -1,12 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Engine telemetry, sleep/wake lifecycle types, worker dispatch & prompt helpers.
-
-use std::collections::{HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, mpsc as std_mpsc};
-use std::time::{Duration, Instant};
-
 use anyhow::{Result, bail};
 use onecat_kv::{
     HiCacheEvictOp, HiCachePrefetchOp, HybridCacheTierMetrics, L2StateMetrics, StateL2DemoteOp,
@@ -24,15 +18,17 @@ use onecat_plan::ModelFamily;
 use onecat_weights::LoadTimings;
 use parking_lot::{Condvar, Mutex, RwLock};
 use serde::{Deserialize, Serialize};
-
-use crate::request::{GenerateRequest, SamplingParams, TokenLogprobInfo, TokenMaskProvider};
-use crate::scheduler::{ContinuousScheduler, PenaltyHistoryCsr, SchedulerMetricsSnapshot};
+use std::collections::{HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, mpsc as std_mpsc};
+use std::time::{Duration, Instant};
 
 pub(super) use super::host_kv_slab::SchedulerRebuildConfig;
-
 use super::telemetry::{
     SpecGpuTimingSample, SpecRoundSample, SpecTelemetryStats, push_bounded_sample,
 };
+use crate::request::{GenerateRequest, SamplingParams, TokenLogprobInfo, TokenMaskProvider};
+use crate::scheduler::{ContinuousScheduler, PenaltyHistoryCsr, SchedulerMetricsSnapshot};
 
 /// Sleep lifecycle state, reports, and engine runtime telemetry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,6 +104,7 @@ pub(super) struct LookaheadPlan {
 }
 
 pub(super) struct StepDispatch {
+    pub(super) read: Option<onecat_models::blocks::read_clock::Ticket>,
     pub(super) input: StepInput,
     pub(super) next_tokens: Vec<i32>,
     pub(super) graph_bucket: Option<usize>,
@@ -444,6 +441,8 @@ pub(super) struct RankInitReport {
 }
 
 pub(crate) struct SharedState {
+    pub(super) read_clock: Option<onecat_models::blocks::read_clock::ReadClock>,
+    pub(super) round_clock: Option<onecat_models::blocks::round_clock::RoundClock>,
     pub(super) incoming: Mutex<Vec<GenerateRequest>>,
     pub(super) has_incoming: AtomicBool,
     pub(super) incoming_reqs: AtomicUsize,
@@ -480,6 +479,8 @@ pub(crate) type EngineShared = SharedState;
 impl SharedState {
     pub(super) fn new(stats: EngineStats) -> Self {
         Self {
+            read_clock: None,
+            round_clock: None,
             incoming: Mutex::new(Vec::new()),
             has_incoming: AtomicBool::new(false),
             incoming_reqs: AtomicUsize::new(0),

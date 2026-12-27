@@ -29,8 +29,8 @@ pub use ffi::{
     OnecatGemmFp8Desc, OnecatGemmFp16Desc, OnecatGemmFp16HmmaDesc, OnecatGemmFp16M8PackedDesc,
     OnecatGemmFp16MultiDesc, OnecatGemmGgufDesc, OnecatGemmInt8Qpn8Desc, OnecatGemmNvfp4Desc,
     OnecatGemmWna16Desc, OnecatGgmlType, OnecatHc1HopDesc, OnecatHcCollapseExpandDesc,
-    OnecatHcCombineDesc, OnecatHcMixesDesc, OnecatHcNormDesc, OnecatHcPack1HopDesc,
-    OnecatHcPeerReduceDesc, OnecatHcPeerUpMixDesc, OnecatHcTransitionDesc,
+    OnecatHcCombineDesc, OnecatHcMixInPlaceDesc, OnecatHcMixesDesc, OnecatHcNormDesc,
+    OnecatHcPack1HopDesc, OnecatHcPeerReduceDesc, OnecatHcPeerUpMixDesc, OnecatHcTransitionDesc,
     OnecatKvClipNormWriteDesc, OnecatKvCodec, OnecatKvTransferKind, OnecatKvTransferOp,
     OnecatLayerNormDesc, OnecatLmHeadQpnDesc, OnecatLocalTopkDesc, OnecatLogitSoftcapDesc,
     OnecatLoopControllerDesc, OnecatLoraBgmvDesc, OnecatMacroBlockKind, OnecatMlaAttnDesc,
@@ -52,18 +52,18 @@ pub use ffi::{
     OnecatQkNormRopeKvDesc, OnecatQrClipScaleDesc, OnecatQsaDenseDecodeDesc,
     OnecatQsaFusedPrepDesc, OnecatQsaPreIndexDesc, OnecatQsaScorerDesc, OnecatQsaShardSelectDesc,
     OnecatQsaSparseAttnDesc, OnecatQsaTopkPagesDesc, OnecatQuantLayout, OnecatQuantizeNvfp4Desc,
-    OnecatRelPagedAttnDesc, OnecatRmsNormDesc, OnecatRopeTailDesc, OnecatSampleDesc,
-    OnecatSconvDynamicDesc, OnecatSconvResidualDesc, OnecatSconvStepDesc, OnecatSliceCopyDesc,
-    OnecatSmPartitionInfo, OnecatSpecConvPrepareDesc, OnecatSpecCtxKvWriteDesc,
-    OnecatSpecDraftAttnDesc, OnecatSpecDraftPrepDesc, OnecatSpecGateUpSiluDesc,
-    OnecatSpecGemmWmmaDesc, OnecatSpecGroupedConvDesc, OnecatSpecMarkovDesc,
-    OnecatSpecMixRmsNormDesc, OnecatSpecPagedGqaDesc, OnecatSpecRejectionTopkDesc,
-    OnecatSpecRmsNormResDesc, OnecatSpecRnnMarkovDesc, OnecatSpecSelectorDesc, OnecatSplit4WayDesc,
-    OnecatStatus, OnecatStream, OnecatTemporalGnSiluDesc, OnecatTieredKvLayerDesc,
-    OnecatTieredKvPackDesc, OnecatTieredKvResolveDesc, OnecatTieredKvWriteDesc,
-    OnecatTpMergeSampleDesc, OnecatVisionLayerNormDesc, OnecatVisionPatchifyDesc,
-    OnecatVisionRope2dDesc, OnecatVisionSdpaDesc, OnecatVisionSpatialMergeDesc,
-    OnecatVramPoolStats, OnecatWideResDesc,
+    OnecatRelPagedAttnDesc, OnecatRmsNormDesc, OnecatRopeStepRowsDesc, OnecatRopeTailDesc,
+    OnecatSampleDesc, OnecatSconvDynamicDesc, OnecatSconvResidualDesc, OnecatSconvStepDesc,
+    OnecatSliceCopyDesc, OnecatSmPartitionInfo, OnecatSpecConvPrepareDesc,
+    OnecatSpecCtxKvWriteDesc, OnecatSpecDraftAttnDesc, OnecatSpecDraftPrepDesc,
+    OnecatSpecGateUpSiluDesc, OnecatSpecGemmWmmaDesc, OnecatSpecGroupedConvDesc,
+    OnecatSpecMarkovDesc, OnecatSpecMixRmsNormDesc, OnecatSpecPagedGqaDesc,
+    OnecatSpecRejectionTopkDesc, OnecatSpecRmsNormResDesc, OnecatSpecRnnMarkovDesc,
+    OnecatSpecSelectorDesc, OnecatSplit4WayDesc, OnecatStatus, OnecatStream,
+    OnecatTemporalGnSiluDesc, OnecatTieredKvLayerDesc, OnecatTieredKvPackDesc,
+    OnecatTieredKvResolveDesc, OnecatTieredKvWriteDesc, OnecatTpMergeSampleDesc,
+    OnecatVisionLayerNormDesc, OnecatVisionPatchifyDesc, OnecatVisionRope2dDesc,
+    OnecatVisionSdpaDesc, OnecatVisionSpatialMergeDesc, OnecatVramPoolStats, OnecatWideResDesc,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -865,6 +865,64 @@ impl GraphCache {
         check(unsafe { ffi::onecat_graph_end_capture(self.raw, bucket_key, stream) })
     }
 
+    /// Instantiate both plain and timed versions of a single-chain capture.
+    pub fn end_capture_timed(&self, key: u64, stream: ffi::OnecatStream) -> Result<()> {
+        check(unsafe { ffi::onecat_graph_end_capture_timed(self.raw, key, stream) })
+    }
+
+    pub fn end_capture_timed_solo(&self, key: u64, stream: ffi::OnecatStream) -> Result<()> {
+        check(unsafe { ffi::onecat_graph_end_capture_timed_solo(self.raw, key, stream) })
+    }
+
+    pub fn launch_timed(&self, key: u64, stream: ffi::OnecatStream) -> Result<()> {
+        check(unsafe { ffi::onecat_graph_launch_timed(self.raw, key, stream) })
+    }
+
+    /// Consume completed event intervals without waiting. The rank owns its
+    /// cache and copies the labels before a bucket can be replaced.
+    pub fn read_times(
+        &self,
+        key: u64,
+        names: &mut std::sync::Arc<Vec<String>>,
+    ) -> Result<Vec<f32>> {
+        let mut times = vec![0.0; 1024];
+        let mut labels = Vec::new();
+        let out = if names.is_empty() {
+            labels.resize(times.len(), ptr::null());
+            labels.as_mut_ptr()
+        } else {
+            ptr::null_mut()
+        };
+        let mut n = 0;
+        check(unsafe {
+            ffi::onecat_graph_read_times(
+                self.raw,
+                key,
+                times.as_mut_ptr(),
+                out,
+                times.len(),
+                &mut n,
+            )
+        })?;
+        if n == 0 || n > times.len() || (!names.is_empty() && n != names.len()) {
+            return Err(OnecatError::InvalidArg(
+                "graph clock node count changed".into(),
+            ));
+        }
+        times.truncate(n);
+        for name in labels.into_iter().take(n) {
+            if name.is_null() {
+                return Err(OnecatError::InvalidArg("graph clock missing name".into()));
+            }
+            std::sync::Arc::make_mut(names).push(
+                unsafe { CStr::from_ptr(name) }
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+        Ok(times)
+    }
+
     pub fn has(&self, bucket_key: u64) -> bool {
         unsafe { ffi::onecat_graph_has(self.raw, bucket_key) }
     }
@@ -936,6 +994,19 @@ impl Drop for AbortCoord {
 // ============================================================================
 // Comm
 // ============================================================================
+
+/// The way the cards of a communicator reach each other (`onecat_comm_route`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommRoute {
+    /// One card, NCCL, or the host-driven fallback.
+    None,
+    /// Peer access with native atomics: every fast path.
+    Nvlink,
+    /// Peer access without them: cards behind a PCIe switch.
+    Peer,
+    /// No peer access: every byte passes through pinned host RAM.
+    Host,
+}
 
 pub struct Comm {
     raw: ffi::OnecatComm,
@@ -1034,6 +1105,70 @@ impl Comm {
     /// `onecat_comm_set_copy_path`. Every rank of the group switches at the same point.
     pub fn set_copy_path(&self, enabled: bool) -> Result<()> {
         check(unsafe { ffi::onecat_comm_set_copy_path(self.raw, enabled) })
+    }
+
+    /// Scatter mode of the copy engines; see `onecat_comm_set_copy_scatter`.
+    pub fn set_copy_scatter(&self, enabled: bool) -> Result<()> {
+        check(unsafe { ffi::onecat_comm_set_copy_scatter(self.raw, enabled) })
+    }
+
+    /// Enable the host reducer before reserving copy buffers and recording graphs.
+    pub fn enable_host_sum(&self) -> Result<()> {
+        check(unsafe { ffi::onecat_comm_set_host_sum(self.raw, true) })
+    }
+
+    /// Select the graph relay and eager bulk sums independently at startup.
+    pub fn set_host_sum_routes(&self, short: bool, long: bool) -> Result<()> {
+        check(unsafe { ffi::onecat_comm_set_host_sum_routes(self.raw, short, long) })
+    }
+
+    /// Only true on a host-mapped four-rank group with its short relay ready.
+    pub fn host_sum_active(&self) -> bool {
+        unsafe { ffi::onecat_comm_host_sum_active(self.raw) }
+    }
+
+    /// Prompt HC and drafter taps must agree on whether residuals are replicated.
+    pub fn host_sum_long_active(&self) -> bool {
+        unsafe { ffi::onecat_comm_host_sum_long_active(self.raw) }
+    }
+
+    /// # Safety
+    /// `send_buf` and `recv_buf` must point to device buffers of `world_size * slice_count` FP16
+    /// values, of which the first `count` are summed.
+    pub unsafe fn reduce_scatter_fp16(
+        &self,
+        send_buf: *const c_void,
+        recv_buf: *mut c_void,
+        slice_count: usize,
+        count: usize,
+        stream: ffi::OnecatStream,
+    ) -> Result<()> {
+        check(unsafe {
+            ffi::onecat_comm_reduce_scatter_fp16(
+                self.raw,
+                send_buf,
+                recv_buf,
+                slice_count,
+                count,
+                stream,
+            )
+        })
+    }
+
+    /// Allocates this rank's copy-path buffers for all-reduces of up to `bytes` on `stream`; see
+    /// `onecat_comm_reserve_copy_path`.
+    pub fn reserve_copy_path(&self, bytes: usize, stream: ffi::OnecatStream) -> Result<()> {
+        check(unsafe { ffi::onecat_comm_reserve_copy_path(self.raw, bytes, stream) })
+    }
+
+    /// The way the cards of this communicator reach each other.
+    pub fn route(&self) -> CommRoute {
+        match unsafe { ffi::onecat_comm_route(self.raw) } {
+            1 => CommRoute::Nvlink,
+            2 => CommRoute::Peer,
+            3 => CommRoute::Host,
+            _ => CommRoute::None,
+        }
     }
 
     /// # Safety

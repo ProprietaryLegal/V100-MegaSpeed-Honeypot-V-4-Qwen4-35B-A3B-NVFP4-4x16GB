@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
-// Modified by 1CatAI. Incorporated vLLM portions retain Apache-2.0. See NOTICE.
+// Modified by 1CatAI, and by PLI Labs in 2026. Incorporated vLLM portions retain Apache-2.0. See NOTICE.
 // 1Cat-vLLM 2.0.0 — L2 SSM/GDN: 3-in-1 Fused Verify + Deferred Replay + RMSNorm.
 // 100% Pure AOT SM70 CUDA — ZERO Triton JIT, ZERO getenv, LOCAL == 0.
 
-#include "gdn_common.cuh"
+#include "runtime/launch_checks.hpp"
+#include "gdn_verify_helpers.cuh"
 
 namespace {
 
@@ -16,152 +17,10 @@ namespace {
 //  and inline out_k16 twin for out_proj. Zero Torch, zero getenv, lmem == 0.)
 // ============================================================================
 
-constexpr int32_t kGdnVerifyTMax = 8;
 constexpr int32_t kGdnVerifyMaxHeads = 4096;
 
 __device__ unsigned g_gdn_verify_norm_done[kGdnVerifyMaxHeads];
 __device__ unsigned g_gdn_verify_conv_done[kGdnVerifyMaxHeads];
-
-__device__ __forceinline__ void gdn_prefetch_l2(const void* addr) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
-  asm volatile("prefetch.global.L2 [%0];" ::"l"(addr));
-#else
-  (void)addr;
-#endif
-}
-
-__device__ __forceinline__ void gdn_stcg_half2(__half* ptr, half2 val) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
-  const uint32_t bits = *reinterpret_cast<const uint32_t*>(&val);
-  asm volatile("st.global.cg.u32 [%0], %1;" ::"l"(ptr), "r"(bits) : "memory");
-#else
-  *reinterpret_cast<half2*>(ptr) = val;
-#endif
-}
-
-__device__ __forceinline__ void gdn_stcg_half(__half* ptr, __half val) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
-  const uint16_t bits = __half_as_ushort(val);
-  asm volatile("st.global.cg.u16 [%0], %1;" ::"l"(ptr), "h"(bits) : "memory");
-#else
-  *ptr = val;
-#endif
-}
-
-__device__ __forceinline__ void gdn_stcg_f32(float* ptr, float val) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
-  asm volatile("st.global.cg.f32 [%0], %1;" ::"l"(ptr), "f"(val) : "memory");
-#else
-  *ptr = val;
-#endif
-}
-
-__device__ __forceinline__ void gdn_stcg_f2(float2* ptr, float2 val) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
-  asm volatile("st.global.cg.v2.f32 [%0], {%1, %2};" ::"l"(ptr), "f"(val.x),
-               "f"(val.y)
-               : "memory");
-#else
-  *ptr = val;
-#endif
-}
-
-__device__ __forceinline__ void gdn_stcs_f4(float4* ptr, float4 val) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
-  asm volatile("st.global.cs.v4.f32 [%0], {%1, %2, %3, %4};" ::"l"(ptr),
-               "f"(val.x), "f"(val.y), "f"(val.z), "f"(val.w)
-               : "memory");
-#else
-  *ptr = val;
-#endif
-}
-
-__device__ __forceinline__ void gdn_stcs_f2(float2* ptr, float2 val) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
-  asm volatile("st.global.cs.v2.f32 [%0], {%1, %2};" ::"l"(ptr), "f"(val.x),
-               "f"(val.y)
-               : "memory");
-#else
-  *ptr = val;
-#endif
-}
-
-__device__ __forceinline__ unsigned gdn_atomic_add_acq_rel_gpu(unsigned* addr,
-                                                               unsigned val) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
-  unsigned prev;
-  asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], %2;"
-               : "=r"(prev)
-               : "l"(addr), "r"(val)
-               : "memory");
-  return prev;
-#else
-  return atomicAdd(addr, val);
-#endif
-}
-
-__device__ __forceinline__ int64_t gdn_verify_rbuf_seq_floats(int32_t H,
-                                                              int32_t HV) {
-  return static_cast<int64_t>(kGdnVerifyTMax) * (H * 128 + HV * 128 + HV * 2);
-}
-
-struct GdnVerify2StepSmem {
-  alignas(16) float q[kGdnVerifyTMax][128];
-  alignas(16) float k[kGdnVerifyTMax][128];
-  alignas(16) float rk[kGdnVerifyTMax][128];
-  alignas(16) float v[kGdnVerifyTMax][16];
-  alignas(16) float rv[kGdnVerifyTMax][16];
-  alignas(16) __half vseq[3 + kGdnVerifyTMax][16];
-  alignas(16) __half vw[4][16];
-  float vb[16];
-  float2 gb[kGdnVerifyTMax];
-  float2 rgb[kGdnVerifyTMax];
-  float kq[kGdnVerifyTMax];
-  float* cur_rb;
-  const float* prv_rb;
-  __half* cur_ch;
-  const __half* prv_ch;
-  __half* cs_base;
-};
-
-struct GdnVerify512Smem {
-  alignas(16) float q[kGdnVerifyTMax][128];
-  alignas(16) float k[kGdnVerifyTMax][128];
-  alignas(16) float rk[kGdnVerifyTMax][128];
-  alignas(16) float v[kGdnVerifyTMax][32];
-  alignas(16) float rv[kGdnVerifyTMax][32];
-  alignas(16) float o[kGdnVerifyTMax][32];
-  float2 gb[kGdnVerifyTMax];
-  float2 rgb[kGdnVerifyTMax];
-  float kq[kGdnVerifyTMax];
-  float rc10[4];
-  float* cur_rb;
-};
-
-__device__ __forceinline__ float gdn_dot8(float4 a0, float4 a1, float4 b0,
-                                          float4 b1) {
-  return fmaf(a0.x, b0.x,
-              fmaf(a0.y, b0.y, fmaf(a0.z, b0.z, a0.w * b0.w))) +
-         fmaf(a1.x, b1.x,
-              fmaf(a1.y, b1.y, fmaf(a1.z, b1.z, a1.w * b1.w)));
-}
-
-__device__ __forceinline__ void gdn_upd_f4_2step(float4& s, float g01, float w0,
-                                                 float4 k0, float u1,
-                                                 float4 k1) {
-  s.x = fmaf(u1, k1.x, fmaf(w0, k0.x, g01 * s.x));
-  s.y = fmaf(u1, k1.y, fmaf(w0, k0.y, g01 * s.y));
-  s.z = fmaf(u1, k1.z, fmaf(w0, k0.z, g01 * s.z));
-  s.w = fmaf(u1, k1.w, fmaf(w0, k0.w, g01 * s.w));
-}
-
-__device__ __forceinline__ void gdn_upd_f4_1step(float4& s, float g, float u,
-                                                 float4 k) {
-  s.x = fmaf(u, k.x, g * s.x);
-  s.y = fmaf(u, k.y, g * s.y);
-  s.z = fmaf(u, k.z, g * s.z);
-  s.w = fmaf(u, k.w, g * s.w);
-}
 
 __device__ __forceinline__ void gdn_verify_fused_norm_epilogue(
     __half* __restrict__ output, __half* __restrict__ out_k16,
@@ -826,6 +685,22 @@ __global__ __launch_bounds__(256, 3) void gdn_verify_fused_3in1_kernel(
 }
 
 
+// The dot product of replay rows 2p and 2p+1, by one warp.
+template <int32_t Rows>
+__device__ __forceinline__ void gdn_verify_replay_pair(GdnVerify512Smem<Rows>& smem,
+                                                       int32_t p, int32_t lane,
+                                                       int32_t R0) {
+  if (2 * p + 1 < R0) {
+    const float4 a = *reinterpret_cast<const float4*>(&smem.rk[2 * p][lane * 4]);
+    const float4 b = *reinterpret_cast<const float4*>(&smem.rk[2 * p + 1][lane * 4]);
+    const float c = warp_reduce_sum(
+        fmaf(a.x, b.x, fmaf(a.y, b.y, fmaf(a.z, b.z, a.w * b.w))));
+    if (lane == 0) {
+      smem.rc10[p] = c;
+    }
+  }
+}
+
 // Wave-Exact Single-Wave 3-in-1 Fused GDN Verify Kernel (total_heads <= 20):
 //   - Fills up to 80 SMs in strictly 1.0 wave (1 CTA/SM, zero 2nd-wave tail!):
 //       * total_heads <= 8  (e.g. Qwen4 HV=8):  kGridX=10, 416t, 32-lane -> 80 CTAs
@@ -835,7 +710,11 @@ __global__ __launch_bounds__(256, 3) void gdn_verify_fused_3in1_kernel(
 //     uses __stcs for conv_hist/conv_state, precomputes replay rc10 in parallel
 //     with Phase 1b Q/K L2-norm, and runs non-divergent bit-exact FP32 2-step
 //     recurrence (regs <= 80, STACK == 0, LOCAL == 0, CUDA Graph safe).
-template <int32_t kGridX, bool kUse32Lane, int32_t kThreads>
+//   - kSmall: the Q/K threads and the V threads run one body of the convolution
+//     instead of a copy each, and the warp sums are loops. The same operations
+//     in the same order: 33.4 KB of program instead of 43.6.
+template <int32_t kGridX, bool kUse32Lane, int32_t kThreads, bool kSmall = false,
+          int32_t kRows = kGdnVerifyTMax>
 __global__ __launch_bounds__(kThreads, 1) void gdn_verify_fused_3in1_1wave_kernel(
     const __half* __restrict__ qkv_ptr, const __half* __restrict__ z_ptr,
     const __half* __restrict__ b_ptr, const __half* __restrict__ a_ptr,
@@ -855,7 +734,8 @@ __global__ __launch_bounds__(kThreads, 1) void gdn_verify_fused_3in1_1wave_kerne
   constexpr int32_t kBaseRows = 128 / kGridX;
   constexpr int32_t kRemRows = 128 - kBaseRows * kGridX;
   constexpr int32_t kNumWarps = kThreads / 32;
-  static_assert(kNumWarps >= 12);
+  static_assert(kNumWarps >= 12 && kNumWarps >= kRows);
+  static_assert(kRows == 8 || kRows == 16);
   static_assert((kUse32Lane ? kNumWarps : (kNumWarps * 2)) >=
                 kBaseRows + (kRemRows > 0 ? 1 : 0));
 
@@ -879,9 +759,9 @@ __global__ __launch_bounds__(kThreads, 1) void gdn_verify_fused_3in1_1wave_kerne
       (query_start_loc != nullptr) ? __ldg(query_start_loc + n) : 0;
   const int32_t eos =
       (query_start_loc != nullptr) ? __ldg(query_start_loc + n + 1) : 0;
-  const int32_t Tc = min(max(0, eos - bos), kGdnVerifyTMax);
+  const int32_t Tc = min(max(0, eos - bos), kRows);
   const int32_t R0 = (replay_lens != nullptr)
-                         ? min(max(0, __ldg(replay_lens + n)), kGdnVerifyTMax)
+                         ? min(max(0, __ldg(replay_lens + n)), kRows)
                          : 0;
   if (Tc == 0 && R0 == 0) {
     return;
@@ -932,7 +812,7 @@ __global__ __launch_bounds__(kThreads, 1) void gdn_verify_fused_3in1_1wave_kerne
     }
   }
 
-  __shared__ GdnVerify512Smem smem;
+  __shared__ GdnVerify512Smem<kRows> smem;
   __shared__ bool s_is_last_conv;
 
   // 2 & 3. Parallel hoisted Phase 1 + Phase 1b (scoped so Phase 1 regs die
@@ -946,8 +826,11 @@ __global__ __launch_bounds__(kThreads, 1) void gdn_verify_fused_3in1_1wave_kerne
     const int32_t q_d = num_k_heads * 128;
     const int32_t v_d = num_v_heads * 128;
     const int32_t qkv_d = 2 * q_d + v_d;
-    const int64_t seq_fl = gdn_verify_rbuf_seq_floats(num_k_heads, num_v_heads);
-    const int64_t chist_seq = static_cast<int64_t>(kGdnVerifyTMax) * qkv_d;
+    const int64_t seq_fl =
+        kRows == kGdnVerifyTMax
+            ? gdn_verify_rbuf_seq_floats(num_k_heads, num_v_heads)
+            : static_cast<int64_t>(kRows) * (q_d + v_d + 2 * num_v_heads);
+    const int64_t chist_seq = static_cast<int64_t>(kRows) * qkv_d;
     float* cur_rb =
         rbuf + (static_cast<int64_t>(side) * rbuf_nmax + rs) * seq_fl;
     const float* prv_rb =
@@ -988,6 +871,25 @@ __global__ __launch_bounds__(kThreads, 1) void gdn_verify_fused_3in1_1wave_kerne
                                                  : __ushort_as_half(0u);
       const __half* xp =
           qkv_ptr + static_cast<int64_t>(bos) * qkv_row_stride + ch;
+      if constexpr (kRows == 16) {
+        // One continuous convolution, including rows crossing the old limit.
+        const float2 w01 = __half22float2(*reinterpret_cast<const half2*>(&w4.x));
+        const float2 w23 = __half22float2(*reinterpret_cast<const half2*>(&w4.y));
+        const float cb = __half2float(cb_h);
+        float a = __half2float(nc0), b = __half2float(nc1), c = __half2float(nc2);
+#pragma unroll 1
+        for (int t = 0; t < Tc; ++t) {
+          const __half h = __ldg(xp + static_cast<int64_t>(t) * qkv_row_stride);
+          const float d = __half2float(h);
+          dst_col[t * dst_stride] = silu_f32(
+              fmaf(a, w01.x, fmaf(b, w01.y, fmaf(c, w23.x, fmaf(d, w23.y, cb)))));
+          if (write_hist) __stcs(cur_ch + static_cast<int64_t>(t) * qkv_d + ch, h);
+          a = b;
+          b = c;
+          c = d;
+        }
+        return;
+      }
       auto ld_x = [&](int32_t t) -> __half {
         return (t < Tc) ? __ldg(xp + static_cast<int64_t>(t) * qkv_row_stride)
                         : __ushort_as_half(0u);
@@ -1049,7 +951,30 @@ __global__ __launch_bounds__(kThreads, 1) void gdn_verify_fused_3in1_1wave_kerne
     __half qk_nc0 = __ushort_as_half(0u);
     __half qk_nc1 = __ushort_as_half(0u);
     __half qk_nc2 = __ushort_as_half(0u);
-    if (tid < 256) {
+    if (kSmall && warp <= 8) {
+      const bool is_qk = (tid < 256);
+      if (is_qk || (warp == 8 && lane < v_cnt)) {
+        const bool is_k = (tid >= 128);
+        const int32_t c_local = tid & 127;
+        qk_ch = is_qk ? ((is_k ? q_d : 0) + kh * 128 + c_local)
+                      : (2 * q_d + hv * 128 + v_base0 + lane);
+        load_committed_conv3(qk_ch, qk_nc0, qk_nc1, qk_nc2);
+        if (Tc > 0) {
+          float* const dst =
+              is_qk ? (is_k ? &smem.k[0][c_local] : &smem.q[0][c_local])
+                    : &smem.v[0][lane];
+          run_conv1d_hoisted(qk_ch, qk_nc0, qk_nc1, qk_nc2, dst,
+                             is_qk ? 128 : 32,
+                             !is_qk || (bx == 0 && is_h_owner));
+        }
+        if (!is_qk && R0 > 0) {
+          __half* vcs = cs_base + static_cast<int64_t>(qk_ch) * 3;
+          __stcs(vcs + 0, qk_nc0);
+          __stcs(vcs + 1, qk_nc1);
+          __stcs(vcs + 2, qk_nc2);
+        }
+      }
+    } else if (!kSmall && tid < 256) {
       const bool is_k = (tid >= 128);
       const int32_t c_local = tid & 127;
       qk_ch = (is_k ? q_d : 0) + kh * 128 + c_local;
@@ -1059,7 +984,7 @@ __global__ __launch_bounds__(kThreads, 1) void gdn_verify_fused_3in1_1wave_kerne
                            is_k ? &smem.k[0][c_local] : &smem.q[0][c_local],
                            128, (bx == 0 && is_h_owner));
       }
-    } else if (warp == 8) {
+    } else if (!kSmall && warp == 8) {
       if (lane < v_cnt) {
         const int32_t v_ch = 2 * q_d + hv * 128 + v_base0 + lane;
         __half vc0, vc1, vc2;
@@ -1090,7 +1015,7 @@ __global__ __launch_bounds__(kThreads, 1) void gdn_verify_fused_3in1_1wave_kerne
       if (R0 > 0 && lane < R0) {
         smem.rgb[lane] =
             __ldg(reinterpret_cast<const float2*>(prv_rb +
-                                                  kGdnVerifyTMax * (q_d + v_d)) +
+                                                  kRows * (q_d + v_d)) +
                   lane * num_v_heads + hv);
       }
     } else if (R0 > 0) {
@@ -1101,7 +1026,7 @@ __global__ __launch_bounds__(kThreads, 1) void gdn_verify_fused_3in1_1wave_kerne
                                             (r * num_k_heads + kh) * 128) +
             lane);
         if (lane < v_cnt) {
-          smem.rv[r][lane] = __ldg(prv_rb + kGdnVerifyTMax * q_d +
+          smem.rv[r][lane] = __ldg(prv_rb + kRows * q_d +
                                    (r * num_v_heads + hv) * 128 + v_base0 +
                                    lane);
         }
@@ -1132,17 +1057,23 @@ __global__ __launch_bounds__(kThreads, 1) void gdn_verify_fused_3in1_1wave_kerne
     }
 
     // Phase 1b: Warps 0..Tc-1 normalize Q/K; Warps 8..11 precompute rc10.
+    // kSmall leaves the sums to one loop over all of them (gdn_warp_sums).
+    auto warp_sum = [](float v) -> float {
+      if constexpr (kSmall) return v;
+      else return warp_reduce_sum(v);
+    };
     if (Tc > 0 && warp < Tc) {
       const float4 q4 =
           *reinterpret_cast<const float4*>(&smem.q[warp][lane * 4]);
       const float4 k4 =
           *reinterpret_cast<const float4*>(&smem.k[warp][lane * 4]);
-      float sq = warp_reduce_sum(
+      float sq = warp_sum(
           fmaf(q4.x, q4.x, fmaf(q4.y, q4.y, fmaf(q4.z, q4.z, q4.w * q4.w))));
-      float sk = warp_reduce_sum(
+      float sk = warp_sum(
           fmaf(k4.x, k4.x, fmaf(k4.y, k4.y, fmaf(k4.z, k4.z, k4.w * k4.w))));
-      float skq = warp_reduce_sum(
+      float skq = warp_sum(
           fmaf(q4.x, k4.x, fmaf(q4.y, k4.y, fmaf(q4.z, k4.z, q4.w * k4.w))));
+      if constexpr (kSmall) gdn_warp_sums<16>(sq, sk, skq);
       constexpr float kInvSqrt128 = 0.08838834764831844f;
       const float rq = rsqrtf(sq + 1e-6f) * kInvSqrt128;
       const float rk = rsqrtf(sk + 1e-6f);
@@ -1153,19 +1084,13 @@ __global__ __launch_bounds__(kThreads, 1) void gdn_verify_fused_3in1_1wave_kerne
           make_float4(q4.x * rq, q4.y * rq, q4.z * rq, q4.w * rq);
       *reinterpret_cast<float4*>(&smem.k[warp][lane * 4]) =
           make_float4(k4.x * rk, k4.y * rk, k4.z * rk, k4.w * rk);
-    } else if (warp >= 8 && warp < 12) {
-      const int32_t p = warp - 8;
-      if (2 * p + 1 < R0) {
-        const float4 a =
-            *reinterpret_cast<const float4*>(&smem.rk[2 * p][lane * 4]);
-        const float4 b =
-            *reinterpret_cast<const float4*>(&smem.rk[2 * p + 1][lane * 4]);
-        const float c = warp_reduce_sum(
-            fmaf(a.x, b.x, fmaf(a.y, b.y, fmaf(a.z, b.z, a.w * b.w))));
-        if (lane == 0) {
-          smem.rc10[p] = c;
-        }
-      }
+    } else if (kRows == 8 && warp >= 8 && warp < 12) {
+      gdn_verify_replay_pair(smem, warp - 8, lane, R0);
+    }
+    if constexpr (kRows == 16) {
+      // A wide round uses all sixteen warps for Q/K. The upper eight
+      // compute one replay pair each as well, before the same barrier.
+      if (warp >= 8 && warp < 16) gdn_verify_replay_pair(smem, warp - 8, lane, R0);
     }
     __syncthreads();
 
@@ -1192,11 +1117,13 @@ __global__ __launch_bounds__(kThreads, 1) void gdn_verify_fused_3in1_1wave_kerne
       return gdn_dot8(x0, x1, y0, y1);
     }
   };
+  constexpr int kFirstStep = kUse32Lane ? 16 : 8;
   auto reduce_lane = [](float v) -> float {
-    constexpr int kStart = kUse32Lane ? 16 : 8;
+    if constexpr (!kSmall) {
 #pragma unroll
-    for (int s = kStart; s > 0; s >>= 1) {
-      v += __shfl_xor_sync(0xFFFFFFFFu, v, s);
+      for (int s = kFirstStep; s > 0; s >>= 1) {
+        v += __shfl_xor_sync(0xFFFFFFFFu, v, s);
+      }
     }
     return v;
   };
@@ -1220,8 +1147,9 @@ __global__ __launch_bounds__(kThreads, 1) void gdn_verify_fused_3in1_1wave_kerne
       const float4 k0b = load_smem_hi(smem.rk[t]);
       const float4 k1a = *reinterpret_cast<const float4*>(&smem.rk[t + 1][lane_off]);
       const float4 k1b = load_smem_hi(smem.rk[t + 1]);
-      const float d0 = reduce_lane(dot_st(k0a, k0b));
-      const float d1 = reduce_lane(dot_st(k1a, k1b));
+      float d0 = reduce_lane(dot_st(k0a, k0b));
+      float d1 = reduce_lane(dot_st(k1a, k1b));
+      if constexpr (kSmall) gdn_warp_sums<kFirstStep>(d0, d1);
       const float c10 = smem.rc10[t >> 1];
       const float2 rgb0 = smem.rgb[t], rgb1 = smem.rgb[t + 1];
       const float g01 = rgb0.x * rgb1.x;
@@ -1237,7 +1165,8 @@ __global__ __launch_bounds__(kThreads, 1) void gdn_verify_fused_3in1_1wave_kerne
       const float2 rgb = smem.rgb[t];
       const float4 ka = *reinterpret_cast<const float4*>(&smem.rk[t][lane_off]);
       const float4 kb = load_smem_hi(smem.rk[t]);
-      const float d = reduce_lane(dot_st(ka, kb));
+      float d = reduce_lane(dot_st(ka, kb));
+      if constexpr (kSmall) gdn_warp_sums<kFirstStep>(d);
       const float u = (smem.rv[t][safe_v_local] - rgb.x * d) * rgb.y;
       gdn_upd_f4_1step(st0, rgb.x, u, ka);
       if constexpr (!kUse32Lane) gdn_upd_f4_1step(st1, rgb.x, u, kb);
@@ -1265,12 +1194,15 @@ __global__ __launch_bounds__(kThreads, 1) void gdn_verify_fused_3in1_1wave_kerne
       const float4 q1b = load_smem_hi(smem.q[tv + 1]);
       const float4 k1a = *reinterpret_cast<const float4*>(&smem.k[tv + 1][lane_off]);
       const float4 k1b = load_smem_hi(smem.k[tv + 1]);
-      const float d0 = reduce_lane(dot_st(k0a, k0b));
-      const float d1 = reduce_lane(dot_st(k1a, k1b));
-      const float oq0 = reduce_lane(dot_st(q0a, q0b));
-      const float oq1 = reduce_lane(dot_st(q1a, q1b));
-      const float c10 = reduce_lane(dot_vec(k1a, k1b, k0a, k0b));
-      const float m10 = reduce_lane(dot_vec(q1a, q1b, k0a, k0b));
+      float d0 = reduce_lane(dot_st(k0a, k0b));
+      float d1 = reduce_lane(dot_st(k1a, k1b));
+      float oq0 = reduce_lane(dot_st(q0a, q0b));
+      float oq1 = reduce_lane(dot_st(q1a, q1b));
+      float c10 = reduce_lane(dot_vec(k1a, k1b, k0a, k0b));
+      float m10 = reduce_lane(dot_vec(q1a, q1b, k0a, k0b));
+      if constexpr (kSmall) {
+        gdn_warp_sums<kFirstStep>(d0, d1, oq0, oq1, c10, m10);
+      }
       const float2 gb0 = smem.gb[tv], gb1 = smem.gb[tv + 1];
       const float g01 = gb0.x * gb1.x;
       const float u0 = (smem.v[tv][safe_v_local] - gb0.x * d0) * gb0.y;
@@ -1296,8 +1228,9 @@ __global__ __launch_bounds__(kThreads, 1) void gdn_verify_fused_3in1_1wave_kerne
       const float4 qb = load_smem_hi(smem.q[tv]);
       const float4 ka = *reinterpret_cast<const float4*>(&smem.k[tv][lane_off]);
       const float4 kb = load_smem_hi(smem.k[tv]);
-      const float d = reduce_lane(dot_st(ka, kb));
-      const float oq = reduce_lane(dot_st(qa, qb));
+      float d = reduce_lane(dot_st(ka, kb));
+      float oq = reduce_lane(dot_st(qa, qb));
+      if constexpr (kSmall) gdn_warp_sums<kFirstStep>(d, oq);
       const float u = (smem.v[tv][safe_v_local] - gb.x * d) * gb.y;
       if (has_vrow && is_lane0) {
         smem.o[tv][my_v_local] = fmaf(u, smem.kq[tv], gb.x * oq);
@@ -1342,7 +1275,7 @@ __global__ __launch_bounds__(kThreads, 1) void gdn_verify_fused_3in1_1wave_kerne
     const int32_t v_d = num_v_heads * 128;
     float* cur_rb = smem.cur_rb;
     if (warp < Tc && lane < v_cnt) {
-      __stcs(cur_rb + kGdnVerifyTMax * q_d +
+      __stcs(cur_rb + kRows * q_d +
                  (warp * num_v_heads + hv) * 128 + v_base0 + lane,
              smem.v[warp][lane]);
     }
@@ -1357,7 +1290,7 @@ __global__ __launch_bounds__(kThreads, 1) void gdn_verify_fused_3in1_1wave_kerne
       }
       if (lane == 0) {
         gdn_stcs_f2(reinterpret_cast<float2*>(cur_rb +
-                                              kGdnVerifyTMax * (q_d + v_d)) +
+                                              kRows * (q_d + v_d)) +
                         warp * num_v_heads + hv,
                     smem.gb[warp]);
       }
@@ -1373,9 +1306,10 @@ __global__ __launch_bounds__(kThreads, 1) void gdn_verify_fused_3in1_1wave_kerne
 
 extern "C" {
 
-OnecatStatus onecat_gdn_verify_fused_3in1(OnecatSession sess,
-                                          const OnecatGdnVerify3In1Desc* desc,
-                                          OnecatStream stream) {
+extern "C++" {
+template <bool kCheckOnly>
+static OnecatStatus dispatch_verify(OnecatSession sess,
+    const OnecatGdnVerify3In1Desc* desc, OnecatStream stream) {
   if (desc == nullptr) {
     onecat::detail::set_last_error("onecat_gdn_verify_fused_3in1: null desc");
     return ONECAT_ERR_INVALID_ARG;
@@ -1392,7 +1326,11 @@ OnecatStatus onecat_gdn_verify_fused_3in1(OnecatSession sess,
   if (num_tokens < 0 || num_k_heads <= 0 || num_v_heads <= 0 ||
       (num_v_heads % num_k_heads) != 0 ||
       num_seqs * num_v_heads > kGdnVerifyMaxHeads || num_slots <= 0 ||
-      rbuf_nmax <= 0) {
+      rbuf_nmax <= 0 ||
+      (desc->small_program < 0 || desc->small_program > 2) ||
+      (desc->small_program == 2 &&
+       (num_k_heads != 4 || num_v_heads != 8 || num_seqs > 4 ||
+        num_tokens > (num_seqs == 1 ? 16 : num_seqs * 8)))) {
     onecat::detail::set_last_error(
         "onecat_gdn_verify_fused_3in1: invalid dimensions");
     return ONECAT_ERR_INVALID_ARG;
@@ -1428,6 +1366,7 @@ OnecatStatus onecat_gdn_verify_fused_3in1(OnecatSession sess,
     }
   }
 
+  if constexpr (kCheckOnly) return ONECAT_OK;
   const int target_dev = (sess != nullptr)
                              ? onecat::detail::unwrap_device(sess)
                              : onecat::detail::unwrap_stream_device(stream);
@@ -1457,10 +1396,11 @@ OnecatStatus onecat_gdn_verify_fused_3in1(OnecatSession sess,
         desc->ba_row_stride, desc->rms_eps, desc->dt_bias_fp32,
         desc->gemma_norm);
   };
-  auto launch_1wave = [&]<int32_t kGridX, bool kUse32Lane, int32_t kThreads>() {
+  auto launch_1wave = [&]<int32_t kGridX, bool kUse32Lane, int32_t kThreads,
+                          bool kSmall = false, int32_t kRows = kGdnVerifyTMax>() {
     const dim3 grid(static_cast<unsigned int>(kGridX),
                     static_cast<unsigned int>(total_heads));
-    gdn_verify_fused_3in1_1wave_kernel<kGridX, kUse32Lane, kThreads>
+    gdn_verify_fused_3in1_1wave_kernel<kGridX, kUse32Lane, kThreads, kSmall, kRows>
         <<<grid, kThreads, 0, cu_stream>>>(
             static_cast<const __half*>(desc->qkv_ptr),
             static_cast<const __half*>(desc->z_ptr),
@@ -1481,7 +1421,12 @@ OnecatStatus onecat_gdn_verify_fused_3in1(OnecatSession sess,
             desc->qkv_row_stride, desc->z_row_stride, desc->ba_row_stride,
             desc->rms_eps, desc->dt_bias_fp32, desc->gemma_norm);
   };
-  if (total_heads <= 8) {
+  if (desc->small_program == 2) {
+    // Same history stride for verify, a return to short/mixed work and flush.
+    launch_1wave.template operator()<10, true, 512, false, 16>();
+  } else if (total_heads <= 8 && desc->small_program == 1) {
+    launch_1wave.template operator()<10, true, 416, true>();
+  } else if (total_heads <= 8) {
     launch_1wave.template operator()<10, true, 416>();
   } else if (total_heads <= 13) {
     launch_1wave.template operator()<6, false, 384>();
@@ -1494,6 +1439,17 @@ OnecatStatus onecat_gdn_verify_fused_3in1(OnecatSession sess,
   }
   return onecat::detail::check_cuda(cudaGetLastError(),
                                     "onecat_gdn_verify_fused_3in1");
+}
+
+OnecatStatus onecat::preflight::verify(const OnecatGdnVerify3In1Desc* desc) {
+  return dispatch_verify<true>(nullptr, desc, nullptr);
+}
+}  // extern "C++"
+
+OnecatStatus onecat_gdn_verify_fused_3in1(OnecatSession sess,
+                                          const OnecatGdnVerify3In1Desc* desc,
+                                          OnecatStream stream) {
+  return dispatch_verify<false>(sess, desc, stream);
 }
 
 }  // extern "C"

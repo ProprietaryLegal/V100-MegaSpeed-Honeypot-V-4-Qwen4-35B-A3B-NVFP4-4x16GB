@@ -5,6 +5,9 @@
 // headers. Zero env-var lookups. Zero local-memory stack spills (LOCAL == 0,
 // STACK == 0) on SM70.
 
+#include "runtime/launch_checks.hpp"
+#include "onecat/ops_step_rows.h"
+#include "step_slots.cuh"
 #include "kernels/common/core_common.cuh"
 #include "tq4_nc_common.cuh"
 
@@ -138,10 +141,44 @@ __device__ __forceinline__ uint8_t fp32_to_fp8_e4m3fn(float x) {
 // Kernel 1: FP64 RoPE Cos/Sin Cache Initialization (#1800)
 // ============================================================================
 
+// Everything a rotary row depends on besides its position.
+struct RopeRowParams {
+  double neg_log_theta_over_dim;
+  double yarn_factor;
+  double yarn_low;
+  double yarn_inv_span;
+  double mscale;
+};
+
+// Entry `i` of the row of `pos` (cos at i, sin at half_dim + i). The one place
+// where a rotary value is computed: a table over all positions and the rows of
+// a single step hold the same bits.
+__device__ __forceinline__ void rope_row_entry(float* __restrict__ row,
+                                               int32_t pos, int32_t i,
+                                               int32_t half_dim,
+                                               const RopeRowParams& p) {
+  double inv_freq =
+      exp_fp64_no_spill(p.neg_log_theta_over_dim * static_cast<double>(2 * i));
+  if (p.yarn_factor > 1.0) {
+    double ramp = (static_cast<double>(i) - p.yarn_low) * p.yarn_inv_span;
+    ramp = (ramp < 0.0) ? 0.0 : ((ramp > 1.0) ? 1.0 : ramp);
+    const double extrap_mask = 1.0 - ramp;
+    inv_freq = (inv_freq / p.yarn_factor) * (1.0 - extrap_mask) +
+               inv_freq * extrap_mask;
+  }
+
+  const double angle = static_cast<double>(pos) * inv_freq;
+  double s = 0.0;
+  double c = 1.0;
+  sincos_fp64_no_spill(angle, &s, &c);
+
+  row[i] = static_cast<float>(c * p.mscale);
+  row[half_dim + i] = static_cast<float>(s * p.mscale);
+}
+
 __global__ __launch_bounds__(256, 2) void rope_init_fp64_cache_kernel(
     float* __restrict__ cache, int32_t max_position, int32_t rotary_dim,
-    double neg_log_theta_over_dim, double yarn_factor, double yarn_low,
-    double yarn_inv_span, double mscale) {
+    RopeRowParams params) {
   const int32_t half_dim = rotary_dim >> 1;
   const int64_t total = static_cast<int64_t>(max_position) * half_dim;
   const int64_t stride =
@@ -153,25 +190,50 @@ __global__ __launch_bounds__(256, 2) void rope_init_fp64_cache_kernel(
     const int32_t pos = static_cast<int32_t>(idx / half_dim);
     const int32_t i =
         static_cast<int32_t>(idx - static_cast<int64_t>(pos) * half_dim);
+    rope_row_entry(cache + static_cast<int64_t>(pos) * rotary_dim, pos, i,
+                   half_dim, params);
+  }
+}
 
-    double inv_freq =
-        exp_fp64_no_spill(neg_log_theta_over_dim * static_cast<double>(2 * i));
-    if (yarn_factor > 1.0) {
-      double ramp = (static_cast<double>(i) - yarn_low) * yarn_inv_span;
-      ramp = (ramp < 0.0) ? 0.0 : ((ramp > 1.0) ? 1.0 : ramp);
-      const double extrap_mask = 1.0 - ramp;
-      inv_freq = (inv_freq / yarn_factor) * (1.0 - extrap_mask) +
-                 inv_freq * extrap_mask;
+// Eight tokens x 32 frequencies, one block per table. The slot block
+// reads only the virtual slots. No block consumes another block's writes.
+__global__ __launch_bounds__(256, 2) void rope_fill_step_dcp_kernel(
+    float* kv, float* starts, float* qk, const int* positions, const int* places,
+    RopeRowParams params, OnecatDcpSlotMapDesc slots) {
+  const int tid = threadIdx.x;
+  if (blockIdx.x == 3) {
+    if (tid < 8) {
+      slots.phys_slots[tid] = onecat::step_slot(__ldg(slots.virtual_slots + tid),
+          slots.dcp_rank, slots.virtual_dummy_block, slots.phys_dummy_block);
     }
+    return;
+  }
+  const int t = tid >> 5;
+  const int p = __ldg((blockIdx.x == 2 ? places : positions) + t)
+                - (blockIdx.x == 1 ? 3 : 0);
+  float* table = blockIdx.x == 2 ? qk : (blockIdx.x == 1 ? starts : kv);
+  rope_row_entry(table + 64 * t, p > 0 ? p : 0, tid & 31, 32, params);
+}
 
-    const double angle = static_cast<double>(pos) * inv_freq;
-    double s = 0.0;
-    double c = 1.0;
-    sincos_fp64_no_spill(angle, &s, &c);
+// Row t of `rows` = the table's row of max(positions[t] + offset, 0).
+__global__ __launch_bounds__(256, 2) void rope_fill_step_rows_kernel(
+    float* __restrict__ rows, const int32_t* __restrict__ positions,
+    int32_t num_rows, int32_t offset, int32_t rotary_dim,
+    RopeRowParams params) {
+  const int32_t half_dim = rotary_dim >> 1;
+  const int64_t total = static_cast<int64_t>(num_rows) * half_dim;
+  const int64_t stride =
+      static_cast<int64_t>(gridDim.x) * static_cast<int64_t>(blockDim.x);
 
-    const int64_t row_off = static_cast<int64_t>(pos) * rotary_dim;
-    cache[row_off + i] = static_cast<float>(c * mscale);
-    cache[row_off + half_dim + i] = static_cast<float>(s * mscale);
+  for (int64_t idx =
+           static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       idx < total; idx += stride) {
+    const int32_t t = static_cast<int32_t>(idx / half_dim);
+    const int32_t i =
+        static_cast<int32_t>(idx - static_cast<int64_t>(t) * half_dim);
+    const int32_t shifted = __ldg(positions + t) + offset;
+    rope_row_entry(rows + static_cast<int64_t>(t) * rotary_dim,
+                   shifted > 0 ? shifted : 0, i, half_dim, params);
   }
 }
 
@@ -1106,26 +1168,10 @@ OnecatStatus launch_qk_norm_rope_kv(const OnecatQkNormRopeKvDesc* desc,
                                     "onecat_qk_norm_rope_kv_write");
 }
 
-}  // namespace
-
-// ============================================================================
-// Public C ABI Exports
-// ============================================================================
-
-extern "C" {
-
-OnecatStatus onecat_rope_init_fp64_cache_ex(
-    void* cos_sin_cache_fp32, int32_t max_position, int32_t rotary_dim,
-    double rope_theta, double yarn_factor, int32_t yarn_original_max_position,
-    OnecatStream stream) {
-  if (cos_sin_cache_fp32 == nullptr || max_position <= 0 || rotary_dim <= 0 ||
-      (rotary_dim & 1) != 0 || rope_theta <= 0.0 ||
-      yarn_original_max_position < 0) {
-    onecat::detail::set_last_error(
-        "onecat_rope_init_fp64_cache_ex: invalid arguments");
-    return ONECAT_ERR_INVALID_ARG;
-  }
-
+// YaRN correction range and scale of a table made for `max_position` rows.
+RopeRowParams rope_row_params(int32_t max_position, int32_t rotary_dim,
+                              double rope_theta, double yarn_factor,
+                              int32_t yarn_original_max_position) {
   const double log_theta = std::log(rope_theta);
   const double neg_log_theta_over_dim =
       -log_theta / static_cast<double>(rotary_dim);
@@ -1158,22 +1204,114 @@ OnecatStatus onecat_rope_init_fp64_cache_ex(
     yarn_inv_span = 1.0 / (high - low);
     mscale = 0.1 * std::log(yarn_factor) + 1.0;
   }
+  return {neg_log_theta_over_dim, yarn_factor, yarn_low, yarn_inv_span, mscale};
+}
 
-  const int32_t half_dim = rotary_dim >> 1;
-  const int64_t total = static_cast<int64_t>(max_position) * half_dim;
-  const int64_t blocks64 = (total + 255LL) / 256LL;
-  const unsigned int grid_x =
-      static_cast<unsigned int>(blocks64 > 65535LL ? 65535LL : blocks64);
+unsigned int rope_row_blocks(int32_t num_rows, int32_t rotary_dim) {
+  const int64_t total = static_cast<int64_t>(num_rows) * (rotary_dim >> 1);
+  const int64_t blocks = (total + 255LL) / 256LL;
+  return static_cast<unsigned int>(blocks > 65535LL ? 65535LL : blocks);
+}
+
+}  // namespace
+
+// ============================================================================
+// Public C ABI Exports
+// ============================================================================
+
+extern "C" {
+
+OnecatStatus onecat_rope_init_fp64_cache_ex(
+    void* cos_sin_cache_fp32, int32_t max_position, int32_t rotary_dim,
+    double rope_theta, double yarn_factor, int32_t yarn_original_max_position,
+    OnecatStream stream) {
+  if (cos_sin_cache_fp32 == nullptr || max_position <= 0 || rotary_dim <= 0 ||
+      (rotary_dim & 1) != 0 || rope_theta <= 0.0 ||
+      yarn_original_max_position < 0) {
+    onecat::detail::set_last_error(
+        "onecat_rope_init_fp64_cache_ex: invalid arguments");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  const RopeRowParams params =
+      rope_row_params(max_position, rotary_dim, rope_theta, yarn_factor,
+                      yarn_original_max_position);
 
   onecat::detail::ScopedDevice dev_guard(
       onecat::detail::unwrap_stream_device(stream));
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
-  rope_init_fp64_cache_kernel<<<grid_x, 256, 0, cu_stream>>>(
+  rope_init_fp64_cache_kernel<<<rope_row_blocks(max_position, rotary_dim), 256,
+                                0, cu_stream>>>(
       static_cast<float*>(cos_sin_cache_fp32), max_position, rotary_dim,
-      neg_log_theta_over_dim, yarn_factor, yarn_low, yarn_inv_span, mscale);
+      params);
 
   return onecat::detail::check_cuda(cudaGetLastError(),
                                     "onecat_rope_init_fp64_cache_ex");
+}
+
+extern "C++" {
+template <bool kCheckOnly>
+static OnecatStatus dispatch_rope(const OnecatRopeStepRowsDesc* desc,
+    OnecatStream stream) {
+  if (desc == nullptr || desc->rows == nullptr || desc->positions == nullptr ||
+      desc->num_rows < 0 || desc->max_position <= 0 || desc->rotary_dim <= 0 ||
+      (desc->rotary_dim & 1) != 0 || desc->rope_theta <= 0.0 ||
+      desc->yarn_original_max_position < 0) {
+    onecat::detail::set_last_error(
+        "onecat_rope_fill_step_rows: invalid arguments");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (desc->num_rows == 0) {
+    return ONECAT_OK;
+  }
+  if constexpr (kCheckOnly) return ONECAT_OK;
+  const RopeRowParams params = rope_row_params(
+      desc->max_position, desc->rotary_dim, desc->rope_theta,
+      desc->yarn_factor, desc->yarn_original_max_position);
+
+  onecat::detail::ScopedDevice dev_guard(
+      onecat::detail::unwrap_stream_device(stream));
+  cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
+  rope_fill_step_rows_kernel<<<rope_row_blocks(desc->num_rows,
+                                               desc->rotary_dim),
+                               256, 0, cu_stream>>>(
+      static_cast<float*>(desc->rows), desc->positions, desc->num_rows,
+      desc->position_offset, desc->rotary_dim, params);
+  return onecat::detail::check_cuda(cudaGetLastError(),
+                                    "onecat_rope_fill_step_rows");
+}
+
+OnecatStatus onecat::preflight::rope(const OnecatRopeStepRowsDesc* desc) {
+  return dispatch_rope<true>(desc, nullptr);
+}
+
+OnecatStatus onecat::preflight::joined(const OnecatRopeStepRowsDesc rows[3],
+                                        const OnecatDcpSlotMapDesc* map) {
+  if (onecat::valid_step_tables(rows, map)) return ONECAT_OK;
+  onecat::detail::set_last_error("joined step requires three distinct 8x64 tables "
+                                 "at offsets 0/-3/0 and DCP2 with 16-token pages");
+  return ONECAT_ERR_INVALID_ARG;
+}
+}  // extern "C++"
+
+OnecatStatus onecat_rope_fill_step_dcp(const OnecatRopeStepRowsDesc rows[3],
+                                      const OnecatDcpSlotMapDesc* slots,
+                                      OnecatStream stream) {
+  const auto status = onecat::preflight::joined(rows, slots);
+  if (status != ONECAT_OK) return status;
+  const auto& r = rows[0];
+  const auto params = rope_row_params(r.max_position, r.rotary_dim, r.rope_theta,
+                                      r.yarn_factor, r.yarn_original_max_position);
+  onecat::detail::ScopedDevice guard(onecat::detail::unwrap_stream_device(stream));
+  ONECAT_CUDA_CHECK(guard.err);
+  rope_fill_step_dcp_kernel<<<4, 256, 0, onecat::detail::unwrap_stream(stream)>>>(
+      static_cast<float*>(r.rows), static_cast<float*>(rows[1].rows),
+      static_cast<float*>(rows[2].rows), r.positions, rows[2].positions, params, *slots);
+  return onecat::detail::check_cuda(cudaGetLastError(), "onecat_rope_fill_step_dcp");
+}
+
+OnecatStatus onecat_rope_fill_step_rows(const OnecatRopeStepRowsDesc* desc,
+                                        OnecatStream stream) {
+  return dispatch_rope<false>(desc, stream);
 }
 
 OnecatStatus onecat_rope_init_fp64_cache(void* cos_sin_cache_fp32,

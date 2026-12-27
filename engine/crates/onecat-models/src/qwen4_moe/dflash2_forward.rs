@@ -9,7 +9,6 @@ use onecat_ops::attention as ops_attn;
 use onecat_ops::comm as ops_comm;
 use onecat_ops::linear as ops_linear;
 use onecat_ops::spec as ops_spec;
-use onecat_ops::tensor as ops_tensor;
 use onecat_ops::{
     Comm, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatGemmFp16MultiDesc, OnecatGemmInt8Qpn8Desc,
     OnecatP2pArConvRmsNormDesc, OnecatPagedAttnDesc, OnecatQkNormRopeKvDesc,
@@ -68,7 +67,7 @@ impl Qwen4MoeRank {
         let d_partial = df.partial(use_fused_df_ar);
 
         // 1. Embed query block [anchor, mask, ..., mask] with target embed_tokens -> FP32 residual + layer 0 input_layernorm
-        sh.vocab_embed.lookup(
+        sh.words()?.lookup(
             comm,
             df.df_slot_ptr(0),
             DeviceMutPtr::from_buf(&df.d_draft_embed_fp16),
@@ -105,6 +104,12 @@ impl Qwen4MoeRank {
             && s.conv_group_size == 16
             && (h % 128) == 0
             && (s.conv_num_groups % 4) == 0;
+        let rope = s.rope.lookup(
+            df.draft_step_rope.as_ref(),
+            df.df_slot_ptr(1),
+            num_tokens,
+            stream,
+        )?;
         for d in 0..s.num_layers {
             let l = &s.layers[d];
 
@@ -307,8 +312,8 @@ impl Qwen4MoeRank {
                 v: df.d_draft_v.as_ptr(),
                 q_norm_w: l.q_norm_w.as_ptr(),
                 k_norm_w: l.k_norm_w.as_ptr(),
-                cos_sin_cache: s.cos_sin_cache.as_ptr(),
-                positions: df.df_slot_ptr(1).as_typed_ptr::<i32>(),
+                cos_sin_cache: rope.cos_sin.as_ptr(),
+                positions: rope.positions.as_typed_ptr::<i32>(),
                 slot_mapping: df.df_slot_ptr(2).as_typed_ptr::<i32>(),
                 k_cache: s.k_caches[d].as_mut_ptr(),
                 v_cache: s.v_caches[d].as_mut_ptr(),
@@ -741,30 +746,19 @@ impl Qwen4MoeRank {
         // 3. Gather mask rows [1..=K] -> CandidateSelector (when present) or full-vocab QPN argmax.
         let row_bytes = (h as usize) * 2;
         let total_draft_rows = eff_b * k;
-        let mask_hidden_ptr = if eff_b == 1 {
-            DevicePtr::from_buf_offset(&df.d_draft_hidden, row_bytes)
-        } else {
-            let row_ids_ptr =
-                DevicePtr::from_buf_offset(&df.d_draft_mask_row_ids, k * df.draft_mask_stride * 4);
-            ops_tensor::qpn_gather_rows_fp16(
-                DevicePtr::from_buf(&df.d_draft_hidden),
-                row_ids_ptr,
-                DeviceMutPtr::from_buf(&df.d_draft_mask_hidden),
-                total_draft_rows as i32,
-                h,
-                stream,
-            )?;
-            DevicePtr::from_buf(&df.d_draft_mask_hidden)
-        };
+        let mask_hidden_ptr = df.mask_hidden_rows(eff_b, k, stream)?;
         if let Some(ref selector) = df.candidate_selector
             && self.lm_head.vocab_owned()
         {
-            return selector.select_greedy(
+            return selector.select_path(
                 sess,
                 comm,
                 &self.lm_head,
                 mask_hidden_ptr,
                 df.df_slot_ptr(0),
+                df.sampling
+                    .coupled
+                    .then(|| df.df_slot_ptr(3).byte_add(eff_b * 4)),
                 k1 as i32,
                 eff_b,
                 k,

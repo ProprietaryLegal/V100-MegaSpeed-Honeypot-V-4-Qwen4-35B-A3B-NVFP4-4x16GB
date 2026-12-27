@@ -534,6 +534,42 @@ pub(super) fn emit_deferred_token<T: TokenizerDecode + ?Sized>(
     finish_reason.is_some()
 }
 
+/// Synchronous callers with their own admission and cancellation use the
+/// same UTF-8 window, special tokens and EOS policy as the scheduler.
+pub struct IncrementalDecoder {
+    state: SeqDetokState,
+    rx: mpsc::UnboundedReceiver<TokenOutput>,
+}
+
+impl IncrementalDecoder {
+    pub fn new(prompt_len: usize) -> Self {
+        let (tx, rx) = mpsc::unbounded_channel();
+        Self {
+            state: SeqDetokState::new(prompt_len, 0, Vec::new(), tx),
+            rx,
+        }
+    }
+
+    pub fn push(
+        &mut self,
+        tokenizer: &impl TokenizerDecode,
+        id: u32,
+        finish: Option<FinishReason>,
+    ) -> anyhow::Result<TokenOutput> {
+        let item = DeferredToken {
+            seq_id: 0,
+            token_id: i32::try_from(id)?,
+            is_eos: finish == Some(FinishReason::Stop),
+            finish_reason: finish,
+            completion_tokens: self.state.generated_u32.len() + 1,
+            logprob_info: None,
+        };
+        // emit_deferred_token sends exactly one TokenOutput synchronously.
+        emit_deferred_token(&mut self.state, &item, tokenizer);
+        Ok(self.rx.try_recv()?)
+    }
+}
+
 #[cfg(test)]
 #[path = "detokenizer_tests.rs"]
 mod tests;

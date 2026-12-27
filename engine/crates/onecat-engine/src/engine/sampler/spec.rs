@@ -24,8 +24,8 @@ use crate::scheduler::PenaltyHistoryCsr;
 
 use super::leviathan::eval_leviathan_batch;
 use super::{
-    Rank0HostBufs, SEED_STEP_MIX, SPARSE_TOPK_K, SamplerBuffers, apply_penalties_bias_and_mask,
-    shard_vocab_range, try_gather_shortlist, validate_seeds,
+    Rank0HostBufs, SEED_STEP_MIX, SamplerBuffers, apply_penalties_bias_and_mask, shard_vocab_range,
+    try_gather_shortlist, validate_seeds,
 };
 
 const FULL_VOCAB_SPEC_MAX_CHUNK_ROWS: usize = 32;
@@ -138,7 +138,7 @@ pub(in crate::engine) fn execute_sparse_spec_rejection_masked(
         stream,
     )?;
 
-    // MTP and DFlash propose deterministic tokens. Draw from the target at
+    // For the matching rule draw from the target at
     // each absolute output position, just as in standard decoding. Accept
     // matching drafts up to the first mismatch and emit that draw (or the
     // bonus token). This keeps the random draws independent of round width.
@@ -158,7 +158,11 @@ pub(in crate::engine) fn execute_sparse_spec_rejection_masked(
         stream,
     )?;
     let (packed, host_packed_len, full_rows) = match gathered {
-        Some(batch) => (Some(batch.packed), batch.host_packed_len, batch.uncovered),
+        Some(batch) => (
+            Some((batch.packed, batch.k)),
+            batch.host_packed_len,
+            batch.uncovered,
+        ),
         None => (None, 0, std::iter::once(0..total_rows).collect()),
     };
     let n_seqs = num_seqs as usize;
@@ -314,7 +318,7 @@ pub(in crate::engine) fn execute_sparse_spec_rejection_masked(
         );
     }
 
-    if let (Some(gathered_ptr), Some(b0)) = (packed, &r0_bufs) {
+    if let (Some((gathered_ptr, k)), Some(b0)) = (packed, &r0_bufs) {
         // The standard sparse sampler also returns the requested logprobs.
         // Avoid a second merge and an independent draw for the same row.
         let merge = OnecatTpMergeSampleDesc {
@@ -344,7 +348,7 @@ pub(in crate::engine) fn execute_sparse_spec_rejection_masked(
             top_logprobs_n: max_top_lp as i32,
             tp_size: if sharded { world_size as i32 } else { 1 },
             num_rows: total_rows as i32,
-            k: SPARSE_TOPK_K as i32,
+            k,
             ..OnecatTpMergeSampleDesc::default()
         };
         ops_spec::tp_merge_topk_and_sample(&merge, stream)?;
@@ -709,7 +713,7 @@ pub(super) fn expand_spec_row_seeds(
     out
 }
 
-/// Exact deterministic-draft speculative acceptance over target-distribution draws
+/// Keep matching drafts through the first target replacement or bonus
 /// `[num_seqs * verify_k]` from either GPU sampler.
 pub(crate) fn match_spec_samples(
     draft_tokens: &[i32],

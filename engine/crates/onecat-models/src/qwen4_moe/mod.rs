@@ -10,6 +10,8 @@
 //   - Vocab-parallel `UnifiedLmHead` + QPN4/QPN8 FR-Spec argmax + DFlash2 split verify (`dflash2_*.rs`)
 
 mod buffers;
+mod copy_drafts;
+mod coupled;
 mod dflash2_capture;
 mod dflash2_ctx_kv;
 mod dflash2_forward;
@@ -17,12 +19,15 @@ mod dflash2_ring;
 mod dflash2_round;
 mod dflash2_weights;
 mod embed;
+mod exec_view;
 mod gdn;
 mod hc;
+mod hc_m8;
 mod hicache;
 mod kv_budget;
 mod layers;
 mod linear;
+mod links;
 mod moe;
 mod moe_fp8;
 mod mtp_forward;
@@ -35,12 +40,17 @@ mod ple_batch;
 mod ple_conv;
 mod ple_lock;
 mod ple_prefetch;
+pub mod pp4;
 mod prefill_lane;
 mod qsa;
 mod qsa_prefill;
 mod qsa_select;
+mod round_clock;
 mod runner;
+mod score_probes;
 mod shared;
+mod small_programs;
+mod step_rope;
 mod tiered_kv;
 mod types;
 mod weights;
@@ -48,26 +58,28 @@ mod weights;
 use std::sync::{Arc, OnceLock};
 
 use anyhow::Result;
-use onecat_ops::attention as ops_attn;
 use onecat_ops::mem as ops_mem;
-use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, HcPeerPool, Session};
+use onecat_ops::{DeviceBuffer, DevicePtr, HcPeerPool, Session};
 use onecat_plan::{AccelerationProfile, ModelConfig, QsaIndexLayout, SM70ExecutionPlan};
 use onecat_vision::resolve_mrope_config;
 use onecat_weights::WeightArena;
 use tracing::info;
 
+pub use self::links::arm_links;
 use self::ple_prefetch::{
     PlePrefetchYieldGuard, decode_ple_rows_parallel, decode_ple_rows_serial, decodes_in_parallel,
     prefetch_ple_row, start_ple_prefetch_if_cold,
 };
 pub use self::ple_prefetch::{
-    PleWarmupSnapshot, join_ple_prefetch, ple_warmup_status, start_ple_prefetch_for_pack_dir,
+    PleWarmupSnapshot, join_ple_prefetch, ple_warmup_status, read_clock_for_pack,
+    round_clock_for_pack, start_ple_prefetch_for_pack_dir,
 };
 
 use crate::blocks::SplitSavePlan;
 use crate::blocks::{
-    DcpAttentionState, LmHeadConfig, StepDeviceStaging, StepStagingConfig, TieredKvLaneScratch,
-    UnifiedLmHead, VisionBridge, resolve_max_batch, verify_replay_dims_eligible,
+    DcpAttentionState, LmHeadConfig, SpecCandidateSelector, StepDeviceStaging, StepStagingConfig,
+    TieredKvLaneScratch, UnifiedLmHead, VisionBridge, resolve_max_batch,
+    verify_replay_dims_eligible,
 };
 
 use self::buffers::{alloc_kv_and_gdn_caches, detect_moe_prepack_workspace_bytes};
@@ -78,8 +90,11 @@ use self::mtp_weights::{
 use self::pack::{pack_hc_and_attn_weights, prepack_moe_nvfp4, prepack_moe_qpn8};
 use self::ple::init_ple_state;
 use self::shared::{
-    Qwen4ExecView, Qwen4Scratch, Qwen4ScratchConfig, Qwen4Shared, resolve_loaded_spec_accel,
+    Qwen4ExecView, Qwen4Scratch, Qwen4ScratchConfig, Qwen4Shared, StepRopeShape,
+    resolve_loaded_spec_accel,
 };
+use self::small_programs::{RoundLayout, SmallPrograms};
+use self::step_rope::{RopeSpec, RopeTable};
 use self::types::{DFlash2State, PleScratch};
 use self::weights::{resolve_embed_and_lm_head, resolve_hc_weights, resolve_target_layers};
 
@@ -97,10 +112,13 @@ pub struct Qwen4MoeRank {
     pub(super) lm_head: UnifiedLmHead,
     pub(super) vision: VisionBridge,
     pub(super) hc_peer_pool: OnceLock<Option<HcPeerPool>>,
+    pp4_packets: pp4::Packets,
 
     ple_scratch: Option<PleScratch>,
     dflash2: Option<DFlash2State>,
     mtp: Option<Qwen4MtpState>,
+    read_clock: Option<Box<crate::blocks::read_clock::Recorder>>,
+    round_clock: Option<Box<round_clock::RankClock>>,
     pub(super) spec_timer: crate::blocks::SpecGpuTimer,
     pub(super) capture_spec_k: usize,
 
@@ -118,61 +136,6 @@ pub struct Qwen4MoeRank {
 }
 
 impl Qwen4MoeRank {
-    #[inline]
-    fn exec_view(&self, sp_hc_graph_safe: bool) -> Qwen4ExecView<'_> {
-        Qwen4ExecView {
-            shared: &self.shared,
-            scratch: &self.scratch,
-            tiered_scratch: self.tiered_scratch.as_ref(),
-            dcp: self.dcp.as_ref(),
-            d_block_table: &self.step_io.d_block_table,
-            max_step_tokens: self.step_io.max_step_tokens,
-            has_active_mrope: self.step_io.has_active_mrope,
-            mrope_positions_ptr: self.step_io.mrope_positions_ptr(),
-            vision: Some(&self.vision),
-            d_embed_local_ids: None,
-            hc_peer_pool: &self.hc_peer_pool,
-            ple_scratch: self.ple_scratch.as_ref(),
-            df_aux_taps: self.dflash2.as_ref().map(|d| d.d_aux_taps.as_slice()),
-            allow_verify_gdn_3in1: true,
-            sp_hc_graph_safe,
-            split: None,
-        }
-    }
-
-    #[inline]
-    pub(super) fn max_spec_steps(&self) -> usize {
-        self.dflash2
-            .as_ref()
-            .map(|d| d.shared.steps)
-            .or_else(|| self.mtp.as_ref().map(|m| m.shared.steps))
-            .unwrap_or(0)
-    }
-
-    #[inline]
-    pub(super) fn active_capture_k(&self) -> usize {
-        let max_k = self.max_spec_steps();
-        if max_k == 0 {
-            0
-        } else {
-            self.capture_spec_k.clamp(1, max_k)
-        }
-    }
-
-    #[inline]
-    fn dflash2_ref(&self) -> Result<&DFlash2State> {
-        self.dflash2
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("Qwen4 DFlash2 state not initialized"))
-    }
-
-    #[inline]
-    fn dflash2_mut(&mut self) -> Result<&mut DFlash2State> {
-        self.dflash2
-            .as_mut()
-            .ok_or_else(|| anyhow::anyhow!("Qwen4 DFlash2 state not initialized"))
-    }
-
     pub fn new(
         sess: &Session,
         arena: WeightArena,
@@ -201,8 +164,10 @@ impl Qwen4MoeRank {
         let gdn_v_head_dim = model_cfg.linear_value_head_dim as i32;
         let gdn_conv_kernel = model_cfg.linear_conv_kernel_dim as i32;
 
-        let use_hc = arena.has("hyper_connection_mixer.hc_norm.weight");
-        let mut final_hc = if use_hc {
+        let pp4 = pp4::validate_plan(&arena, plan)?;
+        let has_final = arena.has("hyper_connection_mixer.hc_norm.weight");
+        let use_hc = has_final || pp4;
+        let mut final_hc = if has_final {
             Some(resolve_hc_weights(&arena, "hyper_connection_mixer", false)?)
         } else {
             None
@@ -212,6 +177,8 @@ impl Qwen4MoeRank {
             let hc = (hdim / hidden_size).max(1);
             let lr = fhc.down.out_features();
             (hc, lr, hdim)
+        } else if pp4 {
+            (4, 256, 8192)
         } else {
             (1, 1, hidden_size)
         };
@@ -234,14 +201,17 @@ impl Qwen4MoeRank {
             |r| (r.yarn_factor, r.original_max_position_embeddings),
         );
         let max_pos = plan.max_context.max(1024);
-        let cos_sin_cache = sess.alloc_buffer(max_pos * (rotary_dim as usize) * 4)?;
-        ops_attn::rope_init_fp64_cache_ex(
-            DeviceMutPtr::from_buf(&cos_sin_cache),
-            max_pos as i32,
-            rotary_dim,
-            model_cfg.rope_theta,
-            yarn_factor,
-            yarn_original as i32,
+        let per_step_rope = onecat_plan::step_rope::step_rope_switch()?;
+        let rope = RopeTable::load(
+            sess,
+            RopeSpec {
+                max_position: max_pos,
+                rotary_dim,
+                theta: model_cfg.rope_theta,
+                yarn_factor,
+                yarn_original,
+            },
+            per_step_rope,
             stream,
         )?;
 
@@ -298,30 +268,14 @@ impl Qwen4MoeRank {
         } else {
             0
         };
-        let spec_steps = df_steps.max(mtp_steps);
-        // Dynamic VRAM-aware speculative batch cap: up to 64 on >=24 GiB GPUs (e.g. 32GB V100),
-        // up to 32 on 16 GiB GPUs (fits GDN + KV cleanly without OOM).
-        let spec_batch_cap = if plan.vram.total_vram_bytes >= 24 * 1024 * 1024 * 1024 {
-            64
-        } else {
-            32
-        };
-        let spec_max_batch = if spec_steps > 0 {
-            max_batch.clamp(1, spec_batch_cap)
-        } else {
-            0
-        };
+        let spec_steps = pp4::replay_steps(pp4, plan.mtp_steps, df_steps.max(mtp_steps));
+        let (max_step_tokens, spec_max_batch) = links::step_shape(plan, spec_steps);
         let df_max_batch = if df_steps > 0 { spec_max_batch } else { 0 };
         let lane_extra_gdn_slots = if plan.prefill_lane.enabled {
             plan.prefill_lane.max_concurrent_jobs
         } else {
             0
         };
-        let max_step_tokens = plan
-            .prefill_chunk
-            .max(max_batch)
-            .max(spec_max_batch * (spec_steps + 1))
-            .max(256);
         let max_blocks_per_seq_cap = plan.max_context.div_ceil(plan.block_size) + 1;
         let graph_max_kv_len = plan.max_context.min(1_048_576) as i32;
         let spec_rbuf_nmax = spec_max_batch.max(1);
@@ -342,9 +296,9 @@ impl Qwen4MoeRank {
             lane_extra_gdn_slots,
             gdn_replay_eligible,
         );
-        embed_lm
-            .vocab_embed
-            .alloc_scratch(sess, max_step_tokens, stream)?;
+        if let Some(embed) = &mut embed_lm.vocab_embed {
+            embed.alloc_scratch(sess, max_step_tokens, stream)?;
+        }
 
         let min_prepack_workspace_bytes = detect_moe_prepack_workspace_bytes(
             &layers,
@@ -395,7 +349,15 @@ impl Qwen4MoeRank {
             },
             stream,
         )?;
-        if df_meta_early.is_some() || mtp_steps > 0 {
+        let has_selector = df_meta_early.is_some() && SpecCandidateSelector::in_pack(&arena);
+        let head_rows = if lm_head.vocab_owned() {
+            lm_head.vocab_local.max(0) as usize
+        } else {
+            0
+        };
+        if !onecat_plan::qwen4_reads_int8_head(has_selector, head_rows, hidden_size as usize) {
+            lm_head.init_qpn4_head(sess, stream)?;
+        } else if df_meta_early.is_some() || mtp_steps > 0 {
             lm_head.init_qpn8_qpn4_heads(sess, true, stream)?;
         }
 
@@ -416,6 +378,24 @@ impl Qwen4MoeRank {
                 || arena.has("mtp.hyper_connection_mixer.hc_norm.weight"));
         let moe_decode_slots =
             512usize.max(spec_max_batch * (spec_steps + 1)) * (top_k as usize).max(8);
+        let step_rope_rows = onecat_plan::step_rope::target_step_rope_rows(
+            max_step_tokens,
+            onecat_vision::has_vision_weights(&arena),
+        );
+        if per_step_rope {
+            anyhow::ensure!(
+                mtp_steps == 0,
+                "ONECAT_Q4_STEP_ROPE serves Qwen4 with a DFlash2 drafter or without drafts: \
+                 the built-in MTP head reads the table over the whole context"
+            );
+            if rank == 0 {
+                info!(
+                    step_rope_rows,
+                    max_pos,
+                    "ONECAT_Q4_STEP_ROPE: rotary rows of each step in place of the tables over the whole context"
+                );
+            }
+        }
         let scratch = Qwen4Scratch::alloc(
             sess,
             &Qwen4ScratchConfig {
@@ -443,6 +423,10 @@ impl Qwen4MoeRank {
                 max_tokens: max_step_tokens,
                 moe_decode_slots,
                 workspace_bytes,
+                step_rope: per_step_rope.then_some(StepRopeShape {
+                    rows: step_rope_rows,
+                    rotary_dim,
+                }),
             },
             stream,
         )?;
@@ -478,6 +462,8 @@ impl Qwen4MoeRank {
             use_hc,
             tp_size,
             plan.nvlink_full_mesh,
+            plan.q4_links.hc_in_place,
+            pp4,
             plan.vram.total_vram_bytes,
             rank,
             hidden_size,
@@ -486,6 +472,12 @@ impl Qwen4MoeRank {
             stream,
         )?;
         let vision = VisionBridge::from_arena(sess, &arena, hidden_size, stream)?;
+        if plan.q4_sampling.coupled || plan.q4_sampling.record_scores {
+            anyhow::ensure!(
+                has_selector && lm_head.vocab_owned(),
+                "Coupling and score recording require a DFlash2 selector and a vocabulary-owned head"
+            );
+        }
         let mut dflash2 = df_meta_early
             .as_ref()
             .map(|meta| {
@@ -502,6 +494,7 @@ impl Qwen4MoeRank {
                     max_batch,
                     df_steps,
                     df_max_batch,
+                    plan.q4_sampling,
                     stream,
                 )
             })
@@ -688,9 +681,21 @@ impl Qwen4MoeRank {
             .map(|d| d.shared.steps)
             .or_else(|| mtp.as_ref().map(|m| m.shared.steps))
             .unwrap_or(0);
+        let layout = RoundLayout::new(
+            plan,
+            model_cfg,
+            capture_spec_k,
+            has_qsa_indexer,
+            per_step_rope,
+            workspace_bytes,
+        );
+        let asked = SmallPrograms::from_env()?;
+        asked.log(&layout, rank);
+        let small_programs = asked.applied(&layout);
         let shared = Arc::new(Qwen4Shared {
             _arena: arena,
             rank,
+            small_programs,
             tp_size,
             dcp_size: plan.dcp_size,
             hidden_size,
@@ -713,12 +718,14 @@ impl Qwen4MoeRank {
             mrope_interleaved,
             rms_eps: model_cfg.rms_norm_eps,
             gemma_rms_norm: model_cfg.gemma_rms_norm,
+            hc_in_place: hc_m8::InPlace::new(plan.q4_links, rank),
             qsa_indexer_heads,
             qsa_indexer_dim,
             qsa_indexer_budget,
             qsa_page_size_idx,
             qsa_topk_num_pages,
             qsa_index,
+            pp4_page_order: Default::default(),
             has_qsa_indexer,
             gdn_sigmoid_output_gate,
             qsa_ring_slot_bytes: caches.qsa_ring_slot_bytes,
@@ -728,7 +735,7 @@ impl Qwen4MoeRank {
             final_norm: embed_lm.final_norm,
             final_hc,
             layers,
-            cos_sin_cache,
+            rope,
             kv_arena,
             tiered_kv,
             gdn_pool,
@@ -738,8 +745,8 @@ impl Qwen4MoeRank {
             dflash2: dflash2.as_ref().map(|d| Arc::clone(&d.shared)),
             mtp: mtp.as_ref().map(|m| Arc::clone(&m.shared)),
         });
-
         Ok(Self {
+            pp4_packets: pp4::Packets::new(plan, &shared._arena)?,
             shared,
             scratch,
             tiered_scratch,
@@ -752,6 +759,16 @@ impl Qwen4MoeRank {
             ple_scratch,
             dflash2,
             mtp,
+            read_clock: crate::blocks::read_clock::Recorder::allocate(
+                plan.read_clock,
+                sess,
+                workspace_bytes,
+            )?,
+            round_clock: if plan.round_clock {
+                Some(Box::new(round_clock::RankClock::new(sess)?))
+            } else {
+                None
+            },
             spec_timer: crate::blocks::SpecGpuTimer::default(),
             capture_spec_k,
             d_seq_lens_cblocks,

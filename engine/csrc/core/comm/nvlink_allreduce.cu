@@ -1186,6 +1186,40 @@ OnecatStatus p2p_all_reduce(OnecatComm comm, const void* send_buf,
 
   detail::ScopedDevice sd(comm->device_id);
   ONECAT_CUDA_CHECK(sd.err);
+  // Graphs have no rank threads at replay. Short graphs use the persistent
+  // relay and long ones keep the original, rank-ordered RS+AG graph nodes.
+  if (g.copy_path.host_sum[comm->rank] && !rs_ag_serves(count) &&
+      dtype == ONECAT_DTYPE_FP16 && count % 2048 == 0) {
+    return host_sum_rows(comm, send_buf, recv_buf, count, stream);
+  }
+  if (g.copy_path.host_sum_long[comm->rank] && rs_ag_serves(count) &&
+      dtype == ONECAT_DTYPE_FP16 && count % 2048 == 0) {
+    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+    ONECAT_CUDA_CHECK(cudaStreamIsCapturing(detail::unwrap_stream(stream), &capture));
+    if (capture == cudaStreamCaptureStatusNone) {
+      return host_sum_bulk(comm, send_buf, recv_buf, count, stream);
+    }
+  }
+  // Scatter mode: every rank sums its own slice, then the slices are gathered.
+  const size_t scatter_slice =
+      (count / static_cast<size_t>(g.world_size) + 7u) / 8u * 8u;
+  bool scatter = false;
+  if (const OnecatStatus st = p2p_copy_scatter_route(
+          comm, stream,
+          p2p_copy_scatter_takes_reduce(comm, send_buf, recv_buf, scatter_slice, count, dtype),
+          &scatter);
+      st != ONECAT_OK) {
+    return st;
+  }
+  if (scatter) {
+    const OnecatStatus st =
+        p2p_copy_reduce_scatter(comm, send_buf, recv_buf, scatter_slice, count, stream);
+    if (st != ONECAT_OK) return st;
+    const auto* own = static_cast<const __half*>(recv_buf) +
+                      static_cast<size_t>(comm->rank) * scatter_slice;
+    return p2p_copy_all_gather(comm, own, recv_buf, scatter_slice * sizeof(__half),
+                               count * sizeof(__half), stream);
+  }
   bool copy_path = false;
   const OnecatStatus route =
       p2p_copy_path_route(comm, count * dtype_element_bytes(dtype), stream, &copy_path);
@@ -1339,6 +1373,16 @@ OnecatStatus p2p_all_gather(OnecatComm comm, const void* send_buf,
       (((reinterpret_cast<uintptr_t>(send_buf) |
          reinterpret_cast<uintptr_t>(recv_buf)) &
         15u) == 0u);
+  bool scatter = false;
+  if (const OnecatStatus st = p2p_copy_scatter_route(
+          comm, stream, p2p_copy_scatter_takes_gather(comm, slice_bytes), &scatter);
+      st != ONECAT_OK) {
+    return st;
+  }
+  if (scatter) {
+    return p2p_copy_all_gather(comm, send_buf, recv_buf, slice_bytes,
+                               slice_bytes * static_cast<size_t>(W), stream);
+  }
   if (g.has_device_comm() &&
       (slice_bytes <= kStageSlotBytes ||
        ((slice_bytes & 15u) == 0u && ptrs_a16))) {

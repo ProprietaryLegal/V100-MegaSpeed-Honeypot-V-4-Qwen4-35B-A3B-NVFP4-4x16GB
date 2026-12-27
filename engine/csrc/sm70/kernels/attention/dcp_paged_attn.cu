@@ -10,7 +10,9 @@
 //   - Supports Dense Paged + QSA Sparse (`topk_pages`), FP16 / FP8_E4M3 / INT8 KV
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero env lookups. lmem == 0B.
 
+#include "runtime/launch_checks.hpp"
 #include "dcp_hmma_common.cuh"
+#include "dcp_query_tiles.cuh"
 
 #include <atomic>
 
@@ -1096,9 +1098,10 @@ OnecatStatus dispatch_dcp_codec(const OnecatDcpPagedLseDesc* d, int dev_id,
 
 extern "C" {
 
-OnecatStatus onecat_attn_dcp_paged_lse(OnecatSession sess,
-                                       const OnecatDcpPagedLseDesc* desc,
-                                       OnecatStream stream) {
+extern "C++" {
+template <bool kCheckOnly>
+static OnecatStatus dispatch_dense(OnecatSession sess, const OnecatDcpPagedLseDesc* desc,
+    OnecatStream stream) {
   if (desc == nullptr || desc->q == nullptr || desc->k_cache == nullptr ||
       desc->v_cache == nullptr || desc->block_table == nullptr ||
       desc->seq_lens == nullptr || desc->query_start_loc == nullptr ||
@@ -1120,6 +1123,11 @@ OnecatStatus onecat_attn_dcp_paged_lse(OnecatSession sess,
     return ONECAT_ERR_INVALID_ARG;
   }
 
+  if constexpr (kCheckOnly) {
+    // The control must also meet the short INT8 split contract of the
+    // candidate. A valid generic decode call would exercise a different grid.
+    return onecat::preflight::tiles(desc);
+  }
   const int target_dev = (sess != nullptr)
                              ? onecat::detail::unwrap_device(sess)
                              : onecat::detail::unwrap_stream_device(stream);
@@ -1138,6 +1146,63 @@ OnecatStatus onecat_attn_dcp_paged_lse(OnecatSession sess,
           "onecat_attn_dcp_paged_lse: supported head_dim values are 64, 128, 256");
       return ONECAT_ERR_UNSUPPORTED;
   }
+}
+
+OnecatStatus onecat::preflight::dense(const OnecatDcpPagedLseDesc* desc) {
+  return dispatch_dense<true>(nullptr, desc, nullptr);
+}
+}  // extern "C++"
+
+OnecatStatus onecat_attn_dcp_paged_lse(OnecatSession sess,
+                                       const OnecatDcpPagedLseDesc* desc,
+                                       OnecatStream stream) {
+  return dispatch_dense<false>(sess, desc, stream);
+}
+
+extern "C++" {
+template <bool kCheckOnly>
+static OnecatStatus dispatch_tiles(OnecatSession sess, const OnecatDcpPagedLseDesc* d,
+    OnecatStream stream) {
+  // 128 pages / 2 ranks / 4 pages per provisioned split = 16.
+  constexpr int kSplits = 16, kRows = 8 * 8;
+  if (!d || !d->q || !d->k_cache || !d->v_cache || !d->k_scales || !d->v_scales ||
+      !d->block_table || !d->seq_lens || !d->query_start_loc || !d->out_local ||
+      !d->lse_local || !d->workspace || d->topk_pages || d->topk_num_pages ||
+      d->num_seqs != 1 || d->num_tokens != 8 || d->max_q_len != 8 ||
+      d->max_kv_len != 2048 || d->dcp_size != 2 || d->dcp_rank < 0 || d->dcp_rank > 1 ||
+      d->local_q_heads != 4 || d->num_kv_heads != 1 || d->head_dim != 256 ||
+      d->block_size != 16 || !d->is_causal || d->kv_codec != ONECAT_KV_INT8_PER_TOKEN_HEAD ||
+      d->peer_stride_bytes < 32 * 256 * 2 || d->peer_stride_bytes % 16 ||
+      d->workspace_bytes < kRows * kSplits * 257 * sizeof(float)) {
+    onecat::detail::set_last_error("DCP tiles require causal 8x8 D256 INT8 verification with 16 splits");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if constexpr (kCheckOnly) return ONECAT_OK;
+  const int dev = sess ? onecat::detail::unwrap_device(sess)
+                       : onecat::detail::unwrap_stream_device(stream);
+  onecat::detail::ScopedDevice guard(dev);
+  ONECAT_CUDA_CHECK(guard.err);
+  cudaStream_t cs = onecat::detail::unwrap_stream(stream);
+  auto* o = static_cast<float*>(d->workspace);
+  auto* lse = o + kRows * kSplits * 256;
+  onecat::dcp_tiles::dcp_query_tiles_kernel<<<dim3(8, kSplits), 256, 0, cs>>>(*d, o, lse);
+  const OnecatStatus st = check_kernel_launch("dcp_query_tiles");
+  if (st != ONECAT_OK) return st;
+  dcp_splitk_reduce_kernel<256><<<kRows, 256, 0, cs>>>(
+      o, lse, static_cast<uint8_t*>(d->out_local), reinterpret_cast<uint8_t*>(d->lse_local),
+      d->peer_stride_bytes, d->peer_stride_bytes, 8, 2, 4, kSplits);
+  return check_kernel_launch("dcp_query_tiles_reduce");
+}
+
+OnecatStatus onecat::preflight::tiles(const OnecatDcpPagedLseDesc* d) {
+  return dispatch_tiles<true>(nullptr, d, nullptr);
+}
+}  // extern "C++"
+
+OnecatStatus onecat_attn_dcp_paged_lse_tiles(OnecatSession sess,
+                                             const OnecatDcpPagedLseDesc* d,
+                                             OnecatStream stream) {
+  return dispatch_tiles<false>(sess, d, stream);
 }
 
 }  // extern "C"

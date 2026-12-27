@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
-// Modified by 1CatAI. Incorporated vLLM portions retain Apache-2.0. See NOTICE.
+// Modified by 1CatAI, and by PLI Labs in 2026. Incorporated vLLM portions retain Apache-2.0. See NOTICE.
 // 1Cat-vLLM 2.0.0 — L2 MoE Top-K Router & Single-Launch Fused
 // Router + SharedUp + RoutePlan (E=256, H=2048, topk=8, I_sh in {128,256,512},
 // M=1..512) SM70 Kernels.
@@ -7,6 +7,7 @@
 // qwen38_gdn_input_batch_sm70.cu.
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero env lookups. lmem == 0.
 
+#include "runtime/launch_checks.hpp"
 #include "../common/sm70_common.cuh"
 
 #include <algorithm>
@@ -1070,12 +1071,6 @@ OnecatStatus launch_flagship_router_shared_up(
   auto* rout = static_cast<half*>(desc->router_out);
   auto* sout = static_cast<half*>(desc->shared_out);
   auto* scratch = static_cast<RouterScratch*>(desc->scratch);
-  if (m <= 16 && (scratch == nullptr || desc->scratch_bytes < sizeof(RouterScratch))) {
-    onecat::detail::set_last_error(
-        "onecat_moe_router_plan_shared_up: scratch below "
-        "onecat_moe_router_scratch_bytes");
-    return ONECAT_ERR_INVALID_ARG;
-  }
   if (m <= 8) {
     skinny_moe_router_80cta_m8_kernel<kInter><<<64u + su_ctas, 256, 0, cu_stream>>>(
         x, rw, sw, rout, sout, desc->weights, desc->perm, desc->gids,
@@ -1225,15 +1220,17 @@ OnecatStatus onecat_moe_router_topk(const OnecatMoeRouterDesc* desc,
              : launch_router_kernel<2, false>(desc, smem_bytes, cu_stream);
 }
 
-OnecatStatus onecat_router_pack_fp16_weights(const void* src_rw, void* dst_rw,
-                                             const void* src_sw, void* dst_sw,
-                                             OnecatStream stream) {
+extern "C++" {
+template <bool kCheckOnly>
+static OnecatStatus dispatch_pack_router(const void* src_rw, void* dst_rw,
+    const void* src_sw, void* dst_sw, OnecatStream stream) {
   if (src_rw == nullptr || dst_rw == nullptr || src_sw == nullptr ||
       dst_sw == nullptr) {
     onecat::detail::set_last_error(
         "onecat_router_pack_fp16_weights: null pointer");
     return ONECAT_ERR_INVALID_ARG;
   }
+  if constexpr (kCheckOnly) return ONECAT_OK;
   onecat::detail::ScopedDevice dev_guard(
       onecat::detail::unwrap_stream_device(stream));
   if (dev_guard.err != cudaSuccess) {
@@ -1247,6 +1244,18 @@ OnecatStatus onecat_router_pack_fp16_weights(const void* src_rw, void* dst_rw,
   return check_kernel_launch("skinny_moe_router_pack_fp16_kernel");
 }
 
+OnecatStatus onecat::preflight::pack_router(const void* src_rw, void* dst_rw,
+    const void* src_sw, void* dst_sw) {
+  return dispatch_pack_router<true>(src_rw, dst_rw, src_sw, dst_sw, nullptr);
+}
+}  // extern "C++"
+
+OnecatStatus onecat_router_pack_fp16_weights(const void* src_rw, void* dst_rw,
+                                             const void* src_sw, void* dst_sw,
+                                             OnecatStream stream) {
+  return dispatch_pack_router<false>(src_rw, dst_rw, src_sw, dst_sw, stream);
+}
+
 size_t onecat_moe_router_scratch_bytes(int32_t num_experts, int32_t hidden_size,
                                        int32_t shared_inter, int32_t top_k) {
   const RouterModelShape shape =
@@ -1257,8 +1266,10 @@ size_t onecat_moe_router_scratch_bytes(int32_t num_experts, int32_t hidden_size,
              : 0;
 }
 
-OnecatStatus onecat_moe_router_plan_shared_up(
-    const OnecatMoeRouterPlanDesc* desc, OnecatStream stream) {
+extern "C++" {
+template <bool kCheckOnly>
+static OnecatStatus dispatch_router(const OnecatMoeRouterPlanDesc* desc,
+    OnecatStream stream) {
   if (desc == nullptr) {
     onecat::detail::set_last_error(
         "onecat_moe_router_plan_shared_up: null desc");
@@ -1289,6 +1300,14 @@ OnecatStatus onecat_moe_router_plan_shared_up(
         "65535");
     return ONECAT_ERR_INVALID_ARG;
   }
+  if (is_flagship_shape && num_tokens <= 16 &&
+      (!desc->scratch || desc->scratch_bytes < sizeof(RouterScratch))) {
+    onecat::detail::set_last_error(
+        "onecat_moe_router_plan_shared_up: scratch below "
+        "onecat_moe_router_scratch_bytes");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if constexpr (kCheckOnly) return ONECAT_OK;
   onecat::detail::ScopedDevice dev_guard(
       onecat::detail::unwrap_stream_device(stream));
   if (dev_guard.err != cudaSuccess) {
@@ -1406,6 +1425,16 @@ OnecatStatus onecat_moe_router_plan_shared_up(
       static_cast<const half*>(desc->router_out), desc->weights, desc->perm,
       desc->gids, desc->goff, num_tokens, num_experts, top_k);
   return check_kernel_launch("moe_router_plan_from_logits_generic_kernel");
+}
+
+OnecatStatus onecat::preflight::router(const OnecatMoeRouterPlanDesc* desc) {
+  return dispatch_router<true>(desc, nullptr);
+}
+}  // extern "C++"
+
+OnecatStatus onecat_moe_router_plan_shared_up(
+    const OnecatMoeRouterPlanDesc* desc, OnecatStream stream) {
+  return dispatch_router<false>(desc, stream);
 }
 
 }  // extern "C"

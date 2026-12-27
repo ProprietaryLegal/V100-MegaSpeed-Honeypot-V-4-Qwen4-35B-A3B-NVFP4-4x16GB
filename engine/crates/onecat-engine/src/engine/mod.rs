@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
-// 1Cat-vLLM 2.0.0 — Single-Process Multi-Thread TP1/TP2/TP4 Engine with Fixed-Bucket CUDA Graphs
-// and Full MTP k=1..4 Speculative Decoding.
+// Local pipeline and stock rank coordinators share the same request and HTTP interfaces.
 
 mod compiled_loop;
 mod host_kv_slab;
@@ -10,12 +9,14 @@ mod lane_boot;
 mod lane_worker;
 mod lora;
 mod pd_api;
+mod pp4_local;
 mod pp_loop;
 #[cfg(test)]
 mod prefix_state_reuse_tests;
 mod rank_worker;
 mod rank_worker_init;
 pub(crate) mod sampler;
+pub mod score_trace;
 mod submit;
 pub use lora::LoraAdapter;
 mod single_node;
@@ -164,7 +165,9 @@ impl OnecatEngine {
             }
         }
 
-        // Whole-step compiled graph & lockstep DPxEP backend path (e.g. Gaudi 2).
+        if plan.qwen4_stages.is_some() {
+            return pp4_local::start(config, model_cfg, plan, tokenizer, eos_token_ids, t_total);
+        }
         if backend_caps.is_compiled_graph_backend() {
             return compiled_loop::start_compiled_engine(
                 config,
@@ -176,7 +179,6 @@ impl OnecatEngine {
             );
         }
 
-        // Multi-node Pipeline-Parallel path (PP > 1, Stage 0 coordinator).
         if config.pp_size > 1 {
             return pd_api::start_pp_engine(config, model_cfg, plan, tokenizer, eos_token_ids);
         }
@@ -385,14 +387,16 @@ impl OnecatEngine {
         print_ready_and_kv_banner(&startup, &config, &model_cfg, &plan);
 
         let lane_pool = lane_boot::try_boot_prefill_lane(&mut plan, &devices, &starting.txs);
-        let shared = Arc::new(SharedState::new(EngineStats {
+        let mut shared = SharedState::new(EngineStats {
             ready_secs: total_ready_s,
             kv_blocks_free: usable_kv_blocks,
             kv_blocks_total: usable_kv_blocks,
             mtp_steps: active_mtp_steps,
             prefill_lane_enabled: plan.prefill_lane.enabled,
             ..EngineStats::default()
-        }));
+        });
+        single_node_dispatch::install_clocks(&mut shared, &plan, &config.pack_dir)?;
+        let shared = Arc::new(shared);
 
         // Enable bit-exact RadixAttention prefix caching for pure-attention models, and for
         // DeepSeek-V4.1 and hybrid GDN/SConv models only when dedicated prefix-snapshot slots exist.
@@ -415,6 +419,8 @@ impl OnecatEngine {
             // on the wake path via `min(worker_reported, configured_mtp_steps)`.
             configured_mtp_steps,
             uses_ngram_drafter,
+            copy_drafts: plan.q4_sampling.copy_drafts,
+            copy_wide: plan.q4_sampling.copy_wide,
             tp_size: world_size,
             dcp_size: plan.dcp_size,
             eos_token_ids: eos_token_ids.clone(),
@@ -771,8 +777,12 @@ impl OnecatEngine {
         shutdown_engine(
             &self.shared,
             self.config.pp_stage,
-            // Shut down cross-cluster PD IB RDMA workers before dropping stage VRAM!
-            || self.pd_orchestrator.shutdown_transport(),
+            || {
+                self.pd_orchestrator.shutdown_transport();
+                if self.plan.qwen4_stages.is_some() {
+                    drop(self.shared.incoming.lock());
+                }
+            },
             &mut self.coordinator,
             &self.worker_txs,
             &mut self.workers,

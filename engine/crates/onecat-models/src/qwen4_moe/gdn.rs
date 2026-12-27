@@ -4,6 +4,7 @@
 
 use std::ptr;
 
+use crate::blocks::read_clock::Part;
 use anyhow::{Result, ensure};
 use onecat_ops::linear as ops_linear;
 use onecat_ops::ssm as ops_ssm;
@@ -48,17 +49,27 @@ impl Qwen4ExecView<'_> {
             .as_ref()
             .map(|d| d.max_batch)
             .or_else(|| sh.mtp.as_ref().map(|m| m.max_batch))
-            .unwrap_or(0);
+            // PP4 upstream stages verify with the same replay layout
+            // as the last stage, without any private draft weights.
+            .unwrap_or_else(|| {
+                if sh._arena.header.pp_size == 4 {
+                    sh.gdn_pool.rbuf_nmax()
+                } else {
+                    0
+                }
+            });
         let use_gdn_verify_3in1 = self.allow_verify_gdn_3in1
             && !ptrs.out_state_slots.is_null()
             && sh.gdn_pool.verify_replay_enabled()
             && spec_max_b > 0
             && (num_seqs as usize) <= spec_max_b
-            && max_q_len <= 8;
+            && (max_q_len <= 8 || (max_q_len == 16 && num_seqs == 1 && sh.gdn_pool.wide_history()));
+        let decode_proj =
+            self.allow_m8_decode_proj(max_q_len) || use_gdn_verify_3in1 && max_q_len == 16;
         let mut gdn_in_fused = false;
         let mut ba_is_fused = false;
 
-        if self.allow_m8_decode_proj(max_q_len)
+        if decode_proj
             && num_tokens <= 32
             && let Some(ref pw) = gdn.m8_in_proj
         {
@@ -365,6 +376,7 @@ impl Qwen4ExecView<'_> {
             }
         }
 
+        self.trace.end(Part::GdnIn, stream)?;
         let state = &sh.gdn_pool.layers[gdn.gdn_state_idx];
         let gdn_rms_eps = if sh.gdn_sigmoid_output_gate {
             -sh.rms_eps
@@ -431,6 +443,11 @@ impl Qwen4ExecView<'_> {
                     rms_eps: gdn_rms_eps,
                     dt_bias_fp32: true,
                     gemma_norm: false,
+                    small_program: if sh.gdn_pool.wide_history() {
+                        2
+                    } else {
+                        i32::from(sh.small_programs.gdn)
+                    },
                 },
                 stream,
             )?;
@@ -481,16 +498,17 @@ impl Qwen4ExecView<'_> {
             })?;
         }
 
+        self.trace.end(Part::Recurrent, stream)?;
         let mut attn_oproj_fused_qpn8: Option<&'a PackedM8Weight> = None;
         if can_hcx_after_attn
-            && self.allow_m8_decode_proj(max_q_len)
+            && decode_proj
             && let Some(ref pw) = gdn.m8_out_proj
             && ((pw.k == 1024 && pw.n == 2048) || (pw.k == 1536 && pw.n == 2560))
         {
             attn_oproj_fused_qpn8 = Some(pw);
         }
         if attn_oproj_fused_qpn8.is_none() {
-            let m8_out_proj = if self.allow_m8_decode_proj(max_q_len) {
+            let m8_out_proj = if decode_proj {
                 gdn.m8_out_proj.as_ref()
             } else {
                 None
@@ -508,6 +526,7 @@ impl Qwen4ExecView<'_> {
                 stream,
             )?;
         }
+        self.trace.end(Part::GdnOut, stream)?;
         Ok(attn_oproj_fused_qpn8)
     }
 }

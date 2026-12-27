@@ -27,7 +27,7 @@ use crate::LinearWeight;
 
 use super::lm_head_quant::{
     BoundedW8A8State, HotNvfp4DraftHead, HotQpnDraftHead, PackedQpnWeight,
-    build_hot_nvfp4_draft_head, init_bounded_w8a8, pack_qpn8_qpn4_lm_heads,
+    build_hot_nvfp4_draft_head, init_bounded_w8a8, pack_qpn4_copy, pack_qpn8_qpn4_lm_heads,
     reconcile_optional_packs,
 };
 use super::require_comm;
@@ -332,6 +332,22 @@ impl UnifiedLmHead {
             self.qpn8_target = q8;
             self.qpn4_draft = q4;
         }
+        Ok(())
+    }
+
+    /// Packs the INT4-QPN4 copy alone, for a rank that never reads the INT8 one
+    /// (`onecat_plan::qwen4_reads_int8_head`). No room for it is an error.
+    pub fn init_qpn4_head(&mut self, sess: &Session, stream: OnecatStream) -> Result<()> {
+        let Some(fp16_ptr) = self.weight.as_fp16_ptr() else {
+            return Ok(());
+        };
+        self.qpn4_draft = Some(pack_qpn4_copy(
+            sess,
+            fp16_ptr,
+            self.vocab_local,
+            self.hidden_size,
+            stream,
+        )?);
         Ok(())
     }
 

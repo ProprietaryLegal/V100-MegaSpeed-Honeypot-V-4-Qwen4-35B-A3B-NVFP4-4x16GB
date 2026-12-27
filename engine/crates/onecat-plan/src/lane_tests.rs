@@ -318,3 +318,23 @@ fn flash_next_48l_32gb_v100_prefills_on_the_main_stream() {
     assert!(reason.contains("main-stream chunked prefill"));
     assert_eq!(plan.estimated_vram_reserve_bytes, 0);
 }
+
+/// The lane's own rotary rows are in its reserve: 3 x 4,096 rows of 260 B for the target and
+/// 1,024 of 516 B for the drafter's context write.
+#[test]
+fn qwen4_lane_reserve_counts_the_step_rows() {
+    let model = ModelConfig::from_json_value(&serde_json::json!({
+        "architectures": ["Qwen4MoeForCausalLM"], "model_type": "qwen4_moe",
+        "vocab_size": 248320, "hidden_size": 2048, "num_hidden_layers": 40,
+        "num_attention_heads": 16, "num_key_value_heads": 2, "head_dim": 256,
+        "num_experts": 256, "num_experts_per_tok": 8, "moe_intermediate_size": 512,
+        "shared_expert_intermediate_size": 512
+    }))
+    .unwrap();
+    let cfg = EngineConfig {
+        tp_size: 4,
+        ..EngineConfig::default()
+    };
+    let reserve = |on| estimate_qwen4_lane_reserve_bytes(&cfg, &model, 4096, on);
+    assert_eq!(reserve(true) - reserve(false), 3_194_880 + 528_384);
+}

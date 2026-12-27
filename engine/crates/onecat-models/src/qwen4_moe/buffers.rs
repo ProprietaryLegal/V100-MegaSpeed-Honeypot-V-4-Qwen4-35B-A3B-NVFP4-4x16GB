@@ -14,7 +14,9 @@ use crate::blocks::kv_budget::{
     DEFAULT_DEFERRED_RUNTIME_BYTES, PostKvDeferredReserve, default_graph_headroom_bytes,
     query_live_kv_budget,
 };
-use crate::blocks::{GdnPoolConfig, HybridGdnPool, PagedKvArena, TieredKvShared, VisionBridge};
+use crate::blocks::{
+    GdnPoolConfig, HybridGdnPool, PagedKvArena, SpecCandidateSelector, TieredKvShared, VisionBridge,
+};
 
 use super::Qwen4MoeRank;
 pub(super) use super::kv_budget::{
@@ -109,11 +111,18 @@ pub(super) fn alloc_kv_and_gdn_caches(
     } else {
         0
     };
+    let clock_reserve = onecat_plan::switches::clock_reserve_bytes(
+        plan.round_clock || !plan.read_clock.is_off(),
+        plan.tp_size,
+    );
     let budget_args = Qwen4KvBudgetArgs {
+        clock_reserve,
         usable_vram_bytes: plan.vram.usable_vram_bytes as usize,
         total_vram_bytes: plan.vram.total_vram_bytes as usize,
         nvlink_full_mesh: plan.nvlink_full_mesh,
         arena_bytes: arena.manifest.arena_bytes as usize,
+        hc_in_place: plan.q4_links.hc_in_place,
+        link_bytes: super::links::planned_link_bytes(plan, hidden_size as usize),
         tp_size,
         dcp_size,
         vocab_size: vocab_size as usize,
@@ -140,9 +149,11 @@ pub(super) fn alloc_kv_and_gdn_caches(
         max_step_tokens,
         max_batch,
         spec_steps,
+        copy_wide: plan.q4_sampling.copy_wide,
         spec_rbuf_nmax,
         df_kv_per_block,
         has_dflash2: df_meta_early.is_some(),
+        has_dflash2_selector: df_meta_early.is_some() && SpecCandidateSelector::in_pack(arena),
         mtp_kv_layers,
         min_prepack_workspace_bytes,
         prefill_lane_reserve_bytes,
@@ -189,7 +200,13 @@ pub(super) fn alloc_kv_and_gdn_caches(
     };
     let deferred = PostKvDeferredReserve {
         vision_workspace_bytes: VisionBridge::estimated_post_kv_workspace_bytes(arena),
-        graph_headroom_bytes: default_graph_headroom_bytes(plan.enable_cudagraph, spec_steps),
+        graph_headroom_bytes: default_graph_headroom_bytes(plan.enable_cudagraph, spec_steps)
+            + clock_reserve
+            + if plan.q4_sampling.copy_wide {
+                onecat_plan::q4_sampling::WIDE_GRAPH_BYTES
+            } else {
+                0
+            },
         prefill_lane_bytes: prefill_lane_reserve_bytes,
         deferred_runtime_bytes: DEFAULT_DEFERRED_RUNTIME_BYTES,
         post_kv_fixed_bytes: base_gdn_phys_bytes
@@ -295,6 +312,19 @@ pub(super) fn alloc_kv_and_gdn_caches(
             );
         }
     }
+    if plan.qwen4_stages.is_some() {
+        anyhow::ensure!(
+            live.used_live_query,
+            "PP4 needs the actual free card memory"
+        );
+        budget.total_kv_blocks = super::pp4::shared_blocks(
+            plan.vram.num_kv_blocks,
+            plan.vram.kv_block_bytes as usize,
+            budget.total_kv_blocks,
+            budget.total_per_block,
+        )?;
+        budget.avail_kv_bytes = budget.total_kv_blocks * budget.total_per_block;
+    }
     let workspace_bytes = budget.workspace_bytes;
     let native_total_kv_blocks =
         onecat_plan::VramBudget::require_blocks(budget.total_kv_blocks, 64)?;
@@ -373,7 +403,15 @@ pub(super) fn alloc_kv_and_gdn_caches(
         stream,
     )?;
     if spec_steps > 0 {
-        gdn_pool.init_verify_replay(sess, rank, spec_rbuf_nmax, spec_steps + 1, false, stream)?;
+        gdn_pool.init_sized_verify_replay(
+            sess,
+            rank,
+            spec_rbuf_nmax,
+            spec_steps + 1,
+            false,
+            plan.q4_sampling.copy_wide,
+            stream,
+        )?;
     }
 
     let idx_cache_bytes = if has_qsa_indexer {

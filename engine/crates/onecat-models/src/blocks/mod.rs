@@ -16,6 +16,8 @@ mod lm_head_fast;
 pub mod lm_head_quant;
 pub mod lora;
 pub mod moe_dispatch;
+pub mod read_clock;
+pub mod round_clock;
 pub mod spec_driver;
 pub mod spec_selector;
 pub mod spec_stochastic;

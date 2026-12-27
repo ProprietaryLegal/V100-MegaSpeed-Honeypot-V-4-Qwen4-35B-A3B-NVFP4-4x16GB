@@ -6,6 +6,8 @@
 
 mod adaptive_spec;
 mod batch;
+mod chat_copy;
+pub use chat_copy::ChatCopy;
 mod commit;
 mod decode_snapshot;
 mod detokenizer;
@@ -17,6 +19,7 @@ mod lane;
 mod loop_guard;
 mod pd_handoff;
 mod policy;
+pub(crate) mod pp4_output;
 mod preempt;
 pub(crate) mod prefix;
 mod prefix_boundaries;
@@ -49,7 +52,7 @@ use crate::request::{
 
 pub use self::adaptive_spec::AdaptiveSpecController;
 use self::detokenizer::SeqDetokState;
-pub use self::detokenizer::{DeferredToken, decode_token_with_raw_bytes};
+pub use self::detokenizer::{DeferredToken, IncrementalDecoder, decode_token_with_raw_bytes};
 pub use self::dp_coordinator::{DpLockstepScheduler, DpSchedulerConfig, PlannedLockstepStep};
 pub use self::dp_policy::{
     DpSchedulerSnapshot, DpSotaPolicyConfig, PrefillLane, classify_prefill_lane, coalesce_window,
@@ -131,6 +134,7 @@ pub(super) struct ActiveSequence {
     pub(super) mtp_ready: bool,
     pub(super) generated_tokens: Vec<i32>,
     pub(super) all_tokens: Vec<i32>,
+    chat_copy: Option<Box<ChatCopy>>,
     /// Incrementally maintained unique token counts (`0` = prompt-only, `>0` = generated count),
     /// populated ONLY when `req.sampling.has_penalties_or_bias()` is true (O(1) update per token).
     pub(super) penalty_counts: HashMap<i32, i32>,
@@ -318,6 +322,8 @@ pub struct ContinuousScheduler {
     pub(super) uses_physical_kv_positions: bool,
     pub(super) supports_dynamic_k: bool,
     pub(super) uses_ngram_prefix_seed: bool,
+    copy_drafts: bool,
+    copy_wide: bool,
     /// Native shifted-MTP KV is part of each hybrid checkpoint's physical block payload.
     pub(super) mtp_prefix_next: bool,
     pub(super) eos_token_ids: Vec<i32>,
@@ -402,6 +408,8 @@ impl ContinuousScheduler {
             uses_physical_kv_positions: false,
             supports_dynamic_k: true,
             uses_ngram_prefix_seed: false,
+            copy_drafts: false,
+            copy_wide: false,
             mtp_prefix_next: false,
             eos_token_ids,
             vocab_size: i32::MAX as usize,
@@ -501,6 +509,17 @@ impl ContinuousScheduler {
     /// Enables or disables Adaptive Speculative Decoding (`plan.spec_dynamic`).
     pub fn with_spec_dynamic(mut self, enabled: bool) -> Self {
         self.adaptive_spec.set_enabled(enabled);
+        self
+    }
+
+    /// Allow the coordinator to propose earlier continuations for verified rounds.
+    pub(crate) fn with_copy_wide(mut self, enabled: bool) -> Self {
+        self.copy_wide = enabled;
+        self
+    }
+
+    pub(crate) fn with_copy_drafts(mut self, enabled: bool) -> Self {
+        self.copy_drafts = enabled;
         self
     }
 
@@ -1201,6 +1220,11 @@ impl ContinuousScheduler {
                 req.prompt_tokens.len().saturating_sub(plan.cached_tokens);
             let restored_prefix_hash = plan.pending_gdn_restore.map(|(_, h)| h);
             self.running.push(ActiveSequence {
+                chat_copy: self.chat_index(
+                    &req,
+                    preempted_generated_tokens.len(),
+                    plan.cached_tokens,
+                ),
                 req,
                 gdn_slot,
                 mtp_slot,

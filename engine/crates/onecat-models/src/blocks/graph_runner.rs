@@ -194,6 +194,29 @@ impl BucketedGraphRunner {
         Ok(())
     }
 
+    pub(crate) fn cache(&self) -> &GraphCache {
+        &self.cache
+    }
+
+    pub(crate) fn end_profiled_bucket(
+        &self,
+        bucket: usize,
+        stream: OnecatStream,
+        timed: bool,
+        solo: bool,
+    ) -> Result<()> {
+        if timed && solo {
+            self.cache
+                .end_capture_timed_solo(self.key_for(bucket), stream)?;
+            Ok(())
+        } else if timed {
+            self.cache.end_capture_timed(self.key_for(bucket), stream)?;
+            Ok(())
+        } else {
+            self.end_capture_bucket(bucket, stream)
+        }
+    }
+
     #[inline]
     pub fn end_capture_bucket(&self, bucket: usize, stream: OnecatStream) -> Result<()> {
         self.cache.end_capture(self.key_for(bucket), stream)?;

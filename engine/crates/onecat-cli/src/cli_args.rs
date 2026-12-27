@@ -171,6 +171,9 @@ impl BenchPrefixMode {
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum Commands {
+    /// Run one or more greedy Qwen4 text prompts on four local stages.
+    #[command(name = "pp4-forward")]
+    Pp4Forward(crate::pp4_forward::Args),
     /// Render MiniMax-H3-Image INT8 or NVFP4 prompts as PNG files on V100 GPUs.
     Image(crate::image::ImageArgs),
     /// Render MiniMax-H3 Ref2VA 8-step Turbo videos + native 32 kHz stereo audio on V100 GPUs.
@@ -201,6 +204,10 @@ pub(crate) enum Commands {
         /// llama.cpp `mmproj-*.gguf` vision projector packed with a GGUF `--model` (image input).
         #[arg(long)]
         mmproj: Option<PathBuf>,
+        /// Shard `embed_tokens.weight` across TP ranks (`[V/tp, H]`) when auto-packing supported
+        /// families (Mistral 5, Qwen4-MoE) to reduce per-GPU VRAM on tight TP setups.
+        #[arg(long)]
+        shard_embed: bool,
         /// Tensor parallel size (default: auto-detected from .1cw pack, --devices, or visible SM70 GPUs).
         #[arg(long)]
         tp: Option<usize>,
@@ -283,6 +290,10 @@ pub(crate) enum Commands {
         qpn2: bool,
         #[arg(long)]
         no_dedup_replicated: bool,
+        /// Shard `embed_tokens.weight` across TP ranks (`[V/tp, H]`) for supported families
+        /// (Mistral 5, Qwen4-MoE) to reduce per-GPU VRAM on tight TP setups.
+        #[arg(long)]
+        shard_embed: bool,
         /// Refresh only `tokenizer.json` / `tokenizer_config.json` / `pack_meta.json` in an
         /// existing GGUF `.1cw` pack directory without re-packing weights.
         #[arg(long)]
@@ -388,6 +399,10 @@ pub(crate) enum Commands {
         /// llama.cpp `mmproj-*.gguf` vision projector packed with a GGUF `--model` (image input).
         #[arg(long)]
         mmproj: Option<PathBuf>,
+        /// Shard `embed_tokens.weight` across TP ranks (`[V/tp, H]`) when auto-packing supported
+        /// families (Mistral 5, Qwen4-MoE) to reduce per-GPU VRAM on tight TP setups.
+        #[arg(long)]
+        shard_embed: bool,
         #[arg(long)]
         model: PathBuf,
         #[arg(long)]
@@ -475,6 +490,10 @@ pub(crate) enum Commands {
         /// llama.cpp `mmproj-*.gguf` vision projector packed with a GGUF `--model` (image input).
         #[arg(long)]
         mmproj: Option<PathBuf>,
+        /// Shard `embed_tokens.weight` across TP ranks (`[V/tp, H]`) when auto-packing supported
+        /// families (Mistral 5, Qwen4-MoE) to reduce per-GPU VRAM on tight TP setups.
+        #[arg(long)]
+        shard_embed: bool,
         #[arg(long)]
         model: PathBuf,
         #[arg(long, alias = "served-model-name")]
@@ -502,8 +521,9 @@ pub(crate) enum Commands {
         max_concurrency: Option<usize>,
         #[arg(long, default_value_t = 4096)]
         prefill_chunk: usize,
-        #[arg(long, default_value = "fp16")]
-        kv_codec: String,
+        /// KV cache codec (default: fp16, or int8 for one-chat local Qwen4 PP4).
+        #[arg(long)]
+        kv_codec: Option<String>,
         #[arg(long, default_value_t = 0.90)]
         gpu_memory_util: f32,
         /// Optional minimum SM clock gate in MHz (omitted: warn on idle P8 GPUs without refusing startup).
@@ -536,7 +556,7 @@ pub(crate) enum Commands {
         /// Optional OTLP/HTTP JSON trace endpoint (falls back to OTEL_EXPORTER_OTLP_ENDPOINT at startup).
         #[arg(long)]
         otel_endpoint: Option<String>,
-        /// Optional cap when clients omit max_tokens (default: full remaining context).
+        /// Cap when clients omit max_tokens (default: full remaining context, 128 for Qwen4 PP4).
         #[arg(long)]
         default_max_tokens: Option<usize>,
         /// Comma-separated directory allowlist for `file://` multimodal media reads (disabled if empty).

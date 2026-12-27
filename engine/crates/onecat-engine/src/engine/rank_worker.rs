@@ -21,6 +21,7 @@ use super::rank_worker_init::{ActiveRankState, RankCtx, query_used_vram, rank_wo
 use super::sampler::{
     execute_sparse_spec_rejection, execute_sparse_spec_rejection_masked, sample_standard_step,
 };
+use super::telemetry::finish_rank_spec_timing;
 use super::types::{
     MtpRoundDispatch, OverlapRankState, RankInitReport, StepDispatch, WorkerCmd, WorkerResult,
 };
@@ -280,7 +281,7 @@ pub(super) fn rank_worker_main(
                     step.use_restricted_stream,
                 );
                 let res = match active.as_mut() {
-                    Some(st) => execute_rank_step(&ctx, st, &step, vocab_size, stream),
+                    Some(st) => rank_worker_aux::dispatch_step(&ctx, st, &step, vocab_size, stream),
                     None => Err(anyhow::anyhow!("rank {} worker is sleeping", ctx.rank)),
                 };
                 if let Err(ref e) = res {
@@ -466,12 +467,8 @@ fn execute_rank_mtp_round(
         stream,
     )?;
     if dispatch.all_pure_greedy {
-        let gpu_timing = super::telemetry::finish_rank_spec_timing(
-            want_timing,
-            st.runner.as_mut(),
-            rank_gpu_timer,
-            stream,
-        );
+        let gpu_timing =
+            finish_rank_spec_timing(want_timing, st.runner.as_mut(), rank_gpu_timer, stream);
         return Ok(WorkerResult::MtpRound {
             drafts,
             verify,
@@ -502,7 +499,7 @@ fn execute_rank_mtp_round(
             vocab_size,
             &dispatch.seeds,
             stream,
-        )?
+        )
     } else {
         execute_sparse_spec_rejection_masked(
             &ctx.sess,
@@ -522,14 +519,13 @@ fn execute_rank_mtp_round(
             vocab_size,
             &dispatch.seeds,
             stream,
-        )?
-    };
-    let gpu_timing = super::telemetry::finish_rank_spec_timing(
-        want_timing,
-        st.runner.as_mut(),
-        rank_gpu_timer,
-        stream,
-    );
+        )
+    }?;
+    if ctx.plan.q4_sampling.record_scores {
+        super::score_trace::capture(ctx, st, dispatch, &drafts, &counts, stream)?;
+    }
+    let gpu_timing =
+        finish_rank_spec_timing(want_timing, st.runner.as_mut(), rank_gpu_timer, stream);
     Ok(WorkerResult::MtpRound {
         drafts,
         verify: accepted_tokens,
@@ -654,7 +650,7 @@ fn execute_rank_step(
         if needs_mtp_prefill_sync {
             run_mtp_prefill_sync(ctx, st, step, &dummy_tokens, save_after_mtp, stream)?;
         }
-        st.runner.prepare_ahead(&step.input, &step.next_tokens)?;
+        rank_worker_aux::prepare_ahead(st, step, stream)?;
         stream_sync(stream)?;
         return Ok(WorkerResult::Tokens {
             tokens: if ctx.rank == 0 {

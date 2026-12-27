@@ -503,6 +503,9 @@ fn budgets_realistic_4x32gb_and_4x16gb_vram_and_exact_kv_indexer_bytes() {
         nvlink_full_mesh: true,
         compact: true,
         enabled: true,
+        reserve_clock: false,
+        copy_wide: false,
+        q4_links: Default::default(),
     }
     .resolve(&cfg_c64, &hw32[0], &mxfp4, 4096, 8 * GIB);
     assert!(compact.enabled && compact.prefer_main_when_idle);
@@ -514,6 +517,9 @@ fn budgets_realistic_4x32gb_and_4x16gb_vram_and_exact_kv_indexer_bytes() {
         nvlink_full_mesh: true,
         compact: false,
         enabled: false,
+        reserve_clock: false,
+        copy_wide: false,
+        q4_links: Default::default(),
     }
     .resolve(&cfg_c64, &hw32[0], &mxfp4, 4096, 8 * GIB);
     assert!(!disabled.enabled);

@@ -5,7 +5,7 @@
 
 use std::sync::{Arc, OnceLock};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use onecat_ops::mem as ops_mem;
 use onecat_ops::moe as ops_moe;
 use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, HcPeerPool, OnecatStream, Session};
@@ -22,6 +22,8 @@ use crate::blocks::{
 };
 
 use super::mtp_weights::{Qwen4MtpShared, Qwen4MtpState};
+use super::small_programs::SmallPrograms;
+use super::step_rope::{RopeTable, StepRopeRows};
 use super::types::{
     DFlash2State, HcWeights, PleScratch, PleShared, Qwen4DFlash2Shared, Qwen4Layer,
 };
@@ -34,6 +36,7 @@ use super::types::{
 pub(super) struct Qwen4Shared {
     pub(super) _arena: WeightArena,
     pub(super) rank: usize,
+    pub(super) small_programs: SmallPrograms,
     pub(super) tp_size: usize,
     pub(super) dcp_size: usize,
 
@@ -59,6 +62,7 @@ pub(super) struct Qwen4Shared {
     pub(super) mrope_interleaved: bool,
     pub(super) rms_eps: f32,
     pub(super) gemma_rms_norm: bool,
+    pub(super) hc_in_place: super::hc_m8::InPlace,
 
     pub(super) qsa_indexer_heads: i32,
     pub(super) qsa_indexer_dim: i32,
@@ -66,18 +70,19 @@ pub(super) struct Qwen4Shared {
     pub(super) qsa_page_size_idx: i32,
     pub(super) qsa_topk_num_pages: i32,
     pub(super) qsa_index: QsaIndexLayout,
+    pub(super) pp4_page_order: onecat_plan::qwen4_pp::PageOrder,
     pub(super) has_qsa_indexer: bool,
     pub(super) gdn_sigmoid_output_gate: bool,
     pub(super) qsa_ring_slot_bytes: usize,
     pub(super) graph_max_kv_len: i32,
     pub(super) max_blocks_per_seq_cap: usize,
 
-    pub(super) vocab_embed: VocabParallelEmbed,
+    pub(super) vocab_embed: Option<VocabParallelEmbed>,
     pub(super) final_norm: DevicePtr,
     pub(super) final_hc: Option<HcWeights>,
     pub(super) layers: Vec<Qwen4Layer>,
 
-    pub(super) cos_sin_cache: DeviceBuffer,
+    pub(super) rope: RopeTable,
     pub(super) kv_arena: PagedKvArena,
     pub(super) tiered_kv: Option<TieredKvShared>,
     pub(super) gdn_pool: HybridGdnPool,
@@ -115,6 +120,14 @@ pub(super) struct Qwen4ScratchConfig {
     pub(super) max_tokens: usize,
     pub(super) moe_decode_slots: usize,
     pub(super) workspace_bytes: usize,
+    /// Set when the rotary rows are computed for each step.
+    pub(super) step_rope: Option<StepRopeShape>,
+}
+
+/// Rows and width of the rotary rows of one step.
+pub(super) struct StepRopeShape {
+    pub(super) rows: usize,
+    pub(super) rotary_dim: i32,
 }
 
 /// Private per-runner activation and workspace buffers.
@@ -159,6 +172,9 @@ pub(super) struct Qwen4Scratch {
     pub(super) d_shared_gate_logit: DeviceBuffer,
     pub(super) d_ones_f32: DeviceBuffer,
     pub(super) d_workspace: DeviceBuffer,
+    /// Most tokens of one pass.
+    pub(super) max_tokens: usize,
+    pub(super) step_rope: Option<StepRopeRows>,
 }
 
 impl Qwen4Scratch {
@@ -255,6 +271,12 @@ impl Qwen4Scratch {
             d_shared_gate_logit: sess.alloc_buffer(max_t * 2)?,
             d_ones_f32,
             d_workspace: sess.alloc_buffer(cfg.workspace_bytes)?,
+            max_tokens: max_t,
+            step_rope: cfg
+                .step_rope
+                .as_ref()
+                .map(|s| StepRopeRows::alloc(sess, s.rows, s.rotary_dim, stream))
+                .transpose()?,
         })
     }
 }
@@ -263,6 +285,7 @@ impl Qwen4Scratch {
 /// (`Qwen4PrefillLaneRunner`) so both invoke the exact same HC/PLE/GDN/QSA/MoE/MTP kernels
 /// with zero code duplication and strict per-runner scratch/communicator isolation.
 pub(super) struct Qwen4ExecView<'a> {
+    pub(super) trace: crate::blocks::read_clock::Trace<'a>,
     pub(super) shared: &'a Qwen4Shared,
     pub(super) scratch: &'a Qwen4Scratch,
     pub(super) tiered_scratch: Option<&'a TieredKvLaneScratch>,
@@ -375,6 +398,14 @@ impl Qwen4Shared {
             max_tokens,
             moe_decode_slots,
             workspace_bytes,
+            // The prompt lane takes no pictures.
+            step_rope: match self.rope {
+                RopeTable::WholeContext { .. } => None,
+                RopeTable::PerStep(ref spec) => Some(StepRopeShape {
+                    rows: onecat_plan::step_rope::target_step_rope_rows(max_tokens, false),
+                    rotary_dim: spec.rotary_dim,
+                }),
+            },
         }
     }
 
@@ -574,17 +605,18 @@ pub(super) fn resolve_loaded_lm_head_decision(
     };
     let target_desc = if lm_head.qpn8_target().is_some() {
         "lossless QPN8-FP16-certify target head"
+    } else if lm_head.qpn4_draft().is_some() {
+        "lossless QPN4-FP16-certify target head"
     } else {
         "FP16 target head"
     };
     if let Some(df) = dflash2 {
         if let Some(sel) = df.candidate_selector.as_ref() {
-            let quant = if lm_head.qpn4_draft().is_some() {
-                "QPN4/QPN8"
-            } else if lm_head.qpn8_target().is_some() {
-                "QPN8"
-            } else {
-                "FP16"
+            let quant = match (lm_head.qpn4_draft(), lm_head.qpn8_target()) {
+                (Some(_), Some(_)) => "QPN4/QPN8",
+                (Some(_), None) => "QPN4",
+                (None, Some(_)) => "QPN8",
+                (None, None) => "FP16",
             };
             return AccelDecision::active(
                 LmHeadAccelPolicy::FullVocabQpnSelector,
@@ -701,77 +733,14 @@ pub(super) fn resolve_loaded_spec_accel(
     accel
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn qwen4_skinny_single_pass_moe_blocks_prefill_and_prefill_lane() {
-        // Main Path decode/verify (`allow_global_bss == true`, `max_q_len <= 8`) keeps full 1..=512.
-        assert!(!qwen4_allow_skinny_single_pass_moe(true, 0, 1));
-        for q in [1, 4, 8] {
-            for m in [1, 4, 8, 9, 16, 17, 32, 64, 128, 256, 512] {
-                assert!(
-                    qwen4_allow_skinny_single_pass_moe(true, m, q),
-                    "Main Path decode/verify must allow skinny single-pass MoE at m={m}, q={q}"
-                );
-            }
-            assert!(!qwen4_allow_skinny_single_pass_moe(true, 513, q));
-        }
-
-        // Prefill chunks (`max_q_len > 8`) on Main Path MUST use prefill MoE so 16/112/512
-        // match 1024/2032/4096 bit-identically (RSI-0092).
-        for q in [9, 16, 112, 512] {
-            for m in [16, 64, 112, 256, 512] {
-                assert!(
-                    !qwen4_allow_skinny_single_pass_moe(true, m, q),
-                    "Prefill must skip skinny single-pass MoE at m={m}, q={q}"
-                );
-            }
-        }
-
-        // Concurrent Prefill Lane (`allow_global_bss == false`) MUST always use zero-BSS prefill MoE.
-        for q in [1, 8, 16, 512] {
-            for m in [0, 1, 8, 16, 17, 64, 256, 512, 513] {
-                assert!(
-                    !qwen4_allow_skinny_single_pass_moe(false, m, q),
-                    "Prefill Lane must skip skinny single-pass MoE at m={m}, q={q}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn qwen4_qpn8_ctx_gemm_blocks_prefill_and_prefill_lane() {
-        // Main Path decode/verify MTP_SYNC (`max_q_len <= 8`, `m <= 512`) keeps QPN8 fast path.
-        for q in [1, 6, 8] {
-            for m in [1, 8, 16, 32, 64, 128, 256, 512] {
-                assert!(qwen4_allow_qpn8_ctx_gemm(true, m, q));
-            }
-            assert!(!qwen4_allow_qpn8_ctx_gemm(true, 0, q));
-            assert!(!qwen4_allow_qpn8_ctx_gemm(true, 513, q));
-        }
-        // Multi-token prefill chunks (`max_q_len > 8`) and Prefill Lane (`allow_global_bss == false`)
-        // MUST use FP16 context KV so 512-token and 1024-token chunks match bit-identically.
-        for q in [9, 16, 112, 512, 1024] {
-            for m in [16, 64, 112, 256, 512] {
-                assert!(!qwen4_allow_qpn8_ctx_gemm(true, m, q));
-            }
-        }
-        for q in [1, 8, 512] {
-            for m in [1, 8, 16, 64, 65, 128, 256, 512] {
-                assert!(!qwen4_allow_qpn8_ctx_gemm(false, m, q));
-            }
-        }
-    }
-
-    #[test]
-    fn qwen4_hc_1hop_tp4_blocks_multi_token_prefill() {
-        for q in [1, 2, 4, 6, 8] {
-            assert!(qwen4_allow_hc_1hop_tp4(q));
-        }
-        for q in [9, 16, 112, 512, 1024, 4096] {
-            assert!(!qwen4_allow_hc_1hop_tp4(q));
-        }
+impl Qwen4Shared {
+    pub(super) fn words(&self) -> Result<&VocabParallelEmbed> {
+        self.vocab_embed
+            .as_ref()
+            .context("word lookup on a Qwen4 stage without a word table")
     }
 }
+
+#[cfg(test)]
+#[path = "shared_tests.rs"]
+mod tests;

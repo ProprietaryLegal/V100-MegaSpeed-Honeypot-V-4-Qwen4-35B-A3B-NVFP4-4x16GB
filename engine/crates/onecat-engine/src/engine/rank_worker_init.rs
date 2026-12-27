@@ -3,6 +3,7 @@
 // 1Cat-vLLM 2.0.0 — Rank Worker Initialization, Barrier-Safe Lockstep Graph Capture & L2 HiCache DMA.
 
 mod rank_worker_warmup;
+use rank_worker_warmup::capture_mtp_phase;
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -12,7 +13,7 @@ use std::time::Instant;
 use anyhow::{Result, bail};
 use onecat_models::blocks::GraphBucketPolicy;
 use onecat_models::{
-    MTP_DRAFT_GRAPH_BASE, MTP_SYNC_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE, ModelRunner,
+    MTP_DRAFT_GRAPH_BASE, MTP_SYNC_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE, ModelRunner, arm_qwen4_links,
     build_model_runner, spec_graph_key, start_rank_sidecar_prefetch,
 };
 use onecat_ops::linear::load_gemm_code;
@@ -56,6 +57,7 @@ pub(super) struct ActiveRankState {
     pub(super) hicache_host: Option<RankHiCacheHost>,
     pub(super) state_slab: Option<HostStateSlab>,
     pub(super) sampler_bufs: SamplerBuffers,
+    pub(super) trace: Option<super::score_trace::Recorder>,
     pub(super) runner: Box<dyn ModelRunner>,
     pub(super) captured_decode_buckets: HashSet<usize>,
     pub(super) failed_decode_buckets: HashSet<usize>,
@@ -226,48 +228,6 @@ pub(super) fn capture_decode_bucket_lockstep(
     Ok(true)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn capture_mtp_phase(
-    runner: &mut dyn ModelRunner,
-    graph_cache: &GraphCache,
-    graph_barrier: &Barrier,
-    abort: &AtomicBool,
-    graph_key: u64,
-    stream: OnecatStream,
-    prep: impl FnOnce(&mut dyn ModelRunner) -> Result<()>,
-    fwd: impl FnOnce(&mut dyn ModelRunner) -> Result<()>,
-) -> Result<()> {
-    let prep_res = if !abort.load(Ordering::Acquire) {
-        let res = prep(runner);
-        if res.is_err() {
-            abort.store(true, Ordering::Release);
-        }
-        res
-    } else {
-        Ok(())
-    };
-    graph_barrier.wait();
-
-    let cap_res = if !abort.load(Ordering::Acquire) {
-        let res = (|| -> Result<()> {
-            graph_cache.begin_capture(stream)?;
-            let f = fwd(runner);
-            let e = graph_cache.end_capture(graph_key, stream);
-            f?;
-            e?;
-            Ok(())
-        })();
-        if res.is_err() {
-            abort.store(true, Ordering::Release);
-        }
-        res
-    } else {
-        prep_res
-    };
-    graph_barrier.wait();
-    cap_res
-}
-
 /// Captures one MTP Draft + Verify + Sync `(bucket, k)` tier in TP lockstep.
 /// Every rank executes all barrier waits unconditionally so an error never deadlocks peers.
 #[allow(clippy::too_many_arguments)]
@@ -289,28 +249,38 @@ pub(super) fn capture_mtp_bucket_lockstep(
         &ctx.mtp_graph_abort,
     );
     let b = bucket;
+    let timed =
+        ctx.plan.round_clock && bucket == 1 && k == ctx.plan.mtp_steps && graph_key_bit == 0;
+    let strict_fail = strict_fail || timed;
     runner.set_mtp_capture_width(k);
-    let draft_res = capture_mtp_phase(
-        runner,
-        graph_cache,
-        bar,
-        abort,
-        spec_graph_key(MTP_DRAFT_GRAPH_BASE, b, k, max_k) | graph_key_bit,
-        stream,
-        |r| {
-            r.prepare_mtp_draft_capture(sess, b, stream)?;
-            r.forward_mtp_draft_prepared(sess, comm, b, stream)?;
-            stream_sync(stream)?;
-            Ok(())
-        },
-        |r| r.forward_mtp_draft_prepared(sess, comm, b, stream),
-    );
+    // The copy-only tier has no neural mask rows or draft graph.
+    let draft_res = if k == 15 && ctx.plan.q4_sampling.copy_wide {
+        Ok(())
+    } else {
+        capture_mtp_phase(
+            runner,
+            graph_cache,
+            bar,
+            abort,
+            spec_graph_key(MTP_DRAFT_GRAPH_BASE, b, k, max_k) | graph_key_bit,
+            timed,
+            stream,
+            |r| {
+                r.prepare_mtp_draft_capture(sess, b, stream)?;
+                r.forward_mtp_draft_prepared(sess, comm, b, stream)?;
+                stream_sync(stream)?;
+                Ok(())
+            },
+            |r| r.forward_mtp_draft_prepared(sess, comm, b, stream),
+        )
+    };
     let verify_res = capture_mtp_phase(
         runner,
         graph_cache,
         bar,
         abort,
         spec_graph_key(MTP_VERIFY_GRAPH_BASE, b, k, max_k) | graph_key_bit,
+        false,
         stream,
         |r| {
             r.prepare_mtp_verify_capture(sess, b, stream)?;
@@ -326,6 +296,7 @@ pub(super) fn capture_mtp_bucket_lockstep(
         bar,
         abort,
         spec_graph_key(MTP_SYNC_GRAPH_BASE, b, k, max_k) | graph_key_bit,
+        false,
         stream,
         |r| {
             r.prepare_mtp_sync_capture(sess, b, stream)?;
@@ -414,6 +385,12 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
             after_load.free_vram_bytes,
             ctx.plan.block_size,
         );
+        arm_qwen4_links(
+            &ctx.sess,
+            ctx.comm.as_ref(),
+            &ctx.plan,
+            ctx.model_cfg.hidden_size,
+        )?;
         let mut runner =
             build_model_runner(&ctx.sess, arena, &ctx.model_cfg, &rank_plan, ctx.rank)?;
         // Sparse prefill uses the hot budget to split collectives. Agree on the
@@ -472,6 +449,7 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
             max_batch,
             max_rows,
             ctx.model_cfg.vocab_size,
+            ctx.plan.q4_sampling.split_topk,
             stream,
         )?;
         Ok((
@@ -605,7 +583,9 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
             let b_widths = widths_for(runner.as_ref(), bucket);
             let primary_k = b_widths.first().copied().unwrap_or(max_k);
             let mut ok_ks = Vec::with_capacity(b_widths.len());
-            for &k in &b_widths {
+            // Capture the extra verifier with its one-row bucket. Never offer 15 to the drafter.
+            let extra = (ctx.plan.q4_sampling.copy_wide && bucket == 1).then_some(15);
+            for k in b_widths.iter().copied().chain(extra) {
                 let ok = capture_mtp_bucket_lockstep(
                     ctx,
                     runner.as_mut(),
@@ -614,12 +594,14 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
                     k,
                     max_k,
                     0,
-                    ctx.config.strict_plan,
+                    ctx.config.strict_plan || extra == Some(k),
                     stream,
                 )?;
                 if ok {
                     captured_mtp_tiers.insert((bucket, k));
-                    ok_ks.push(k);
+                    if extra != Some(k) {
+                        ok_ks.push(k);
+                    }
                 } else {
                     failed_mtp_tiers.insert((bucket, k));
                     if k == primary_k {
@@ -650,6 +632,13 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
             }
         }
     }
+    anyhow::ensure!(
+        !ctx.plan.q4_sampling.copy_wide
+            || (!mtp_aborted
+                && captured_mtp_tiers.contains(&(1, 7))
+                && captured_mtp_tiers.contains(&(1, 15))),
+        "COPY_WIDE requires both single-chat verifier tiers"
+    );
     let mtp_lazy_buckets = if replay_mtp && !mtp_aborted {
         all_mtp
     } else {
@@ -702,6 +691,7 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
         has_vision_tower: runner.has_vision_tower(),
     };
     let state = ActiveRankState {
+        trace: super::score_trace::Recorder::open(ctx)?,
         graph_cache,
         overlap,
         hicache_host,

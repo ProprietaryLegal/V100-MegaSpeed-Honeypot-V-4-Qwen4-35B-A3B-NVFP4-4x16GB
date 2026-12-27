@@ -314,6 +314,7 @@ impl Qwen35ExecView<'_> {
                     rms_eps: sh.rms_eps,
                     dt_bias_fp32: true,
                     gemma_norm: false,
+                    small_program: 0,
                 },
                 stream,
             )?;

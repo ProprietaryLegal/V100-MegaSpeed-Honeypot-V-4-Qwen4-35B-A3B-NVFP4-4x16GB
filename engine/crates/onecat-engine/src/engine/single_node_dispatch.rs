@@ -400,6 +400,11 @@ pub(super) fn dispatch_work(
                 token_masks,
                 use_restricted_stream,
                 cancel_gate,
+                read: la_ctx
+                    .shared
+                    .read_clock
+                    .as_ref()
+                    .and_then(|clock| clock.start(inp)),
             });
             let started_at = Instant::now();
             la_ctx
@@ -444,10 +449,20 @@ pub(super) fn dispatch_work(
                         top_k: sp.top_k,
                         min_p: sp.min_p,
                         seed,
+                        request_seed: sp.seed,
                     })
                     .collect()
             };
+            if let Some(clock) = &la_ctx.shared.round_clock {
+                scheduled_mtp.round.clock = clock.start(
+                    &scheduled_mtp.seq_ids,
+                    &scheduled_mtp.round,
+                    scheduled_mtp.all_pure_greedy,
+                    mtp_bucket,
+                );
+            }
             let round_for_workers = onecat_models::MtpRoundInput {
+                clock: scheduled_mtp.round.clock.clone(),
                 num_seqs: scheduled_mtp.round.num_seqs,
                 mtp_steps: scheduled_mtp.round.mtp_steps,
                 last_accepted_tokens: std::mem::take(&mut scheduled_mtp.round.last_accepted_tokens),
@@ -462,6 +477,7 @@ pub(super) fn dispatch_work(
                 materialize_logits: scheduled_mtp.round.materialize_logits,
                 rope_pos_deltas: std::mem::take(&mut scheduled_mtp.round.rope_pos_deltas),
                 draft_sampling,
+                copy_drafts: std::mem::take(&mut scheduled_mtp.round.copy_drafts),
             };
             let dispatch = Arc::new(MtpRoundDispatch {
                 round: round_for_workers,
@@ -487,6 +503,10 @@ pub(super) fn dispatch_work(
                 prev_sync: opts.prev_sync,
                 bt_recycle: opts.bt_recycle,
             });
+            tracing::debug!(target: "onecat_engine::copy_price",
+                "COPY_BEGIN b={} k={} copies={} graph={} kv={}",
+                dispatch.round.num_seqs, dispatch.round.mtp_steps, dispatch.round.copy_drafts.len(),
+                mtp_bucket.unwrap_or(0), dispatch.round.max_kv_len);
             let started_at = Instant::now();
             let mtp_tokens = (scheduled_mtp.round.num_seqs.max(0) as usize)
                 * (scheduled_mtp.round.mtp_steps.max(0) as usize + 1);
@@ -719,6 +739,22 @@ impl WorkerCmdPacer {
         );
         Ok(cmd)
     }
+}
+
+/// The clocks a Qwen4 plan asks for, sized from the pack. Without one both stay `None`.
+pub(super) fn install_clocks(
+    shared: &mut SharedState,
+    plan: &onecat_plan::SM70ExecutionPlan,
+    pack_dir: &std::path::Path,
+) -> Result<()> {
+    use onecat_models::qwen4_moe as q4;
+    if !plan.read_clock.is_off() {
+        shared.read_clock = Some(q4::read_clock_for_pack(pack_dir, plan.read_clock)?);
+    }
+    if plan.round_clock {
+        shared.round_clock = Some(q4::round_clock_for_pack(pack_dir, plan)?);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

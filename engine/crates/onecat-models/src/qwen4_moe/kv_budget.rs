@@ -131,6 +131,11 @@ pub(super) struct Qwen4KvBudgetArgs {
     pub total_vram_bytes: usize,
     pub nvlink_full_mesh: bool,
     pub arena_bytes: usize,
+    /// Staging of the link switches (`onecat_plan::q4_links`), already on the card.
+    pub link_bytes: usize,
+    pub clock_reserve: usize,
+    /// The hyper-connections read the checkpoint in place, so no packed copy is made.
+    pub hc_in_place: bool,
     pub tp_size: usize,
     pub dcp_size: usize,
     pub vocab_size: usize,
@@ -158,9 +163,11 @@ pub(super) struct Qwen4KvBudgetArgs {
     pub max_step_tokens: usize,
     pub max_batch: usize,
     pub spec_steps: usize,
+    pub copy_wide: bool,
     pub spec_rbuf_nmax: usize,
     pub df_kv_per_block: usize,
     pub has_dflash2: bool,
+    pub has_dflash2_selector: bool,
     pub mtp_kv_layers: usize,
     pub min_prepack_workspace_bytes: usize,
     pub prefill_lane_reserve_bytes: usize,
@@ -241,13 +248,14 @@ pub(super) fn compute_qwen4_kv_budget(a: &Qwen4KvBudgetArgs) -> Qwen4KvBudgetRes
             a.spec_rbuf_nmax,
             a.spec_steps + 1,
         );
+    let history = if a.copy_wide { 16 } else { 8 };
     let replay_bytes = if replay_eligible {
         let rbuf_layer = 2
             * a.spec_rbuf_nmax
-            * 8
+            * history
             * (a.gdn_k_heads_local * 128 + a.gdn_v_heads_local * 128 + a.gdn_v_heads_local * 2)
             * 4;
-        let chist_layer = 2 * a.spec_rbuf_nmax * 8 * gdn_qkv_local * 2;
+        let chist_layer = 2 * a.spec_rbuf_nmax * history * gdn_qkv_local * 2;
         a.num_gdn_layers * (rbuf_layer + chist_layer)
     } else {
         0
@@ -272,11 +280,18 @@ pub(super) fn compute_qwen4_kv_budget(a: &Qwen4KvBudgetArgs) -> Qwen4KvBudgetRes
     let logits_bytes = max_logit_rows * a.vocab_size * 4;
     let hot_lm_bytes = if a.spec_steps > 0 {
         let local_v = a.vocab_size / a.tp_size.max(1);
-        if a.hidden_size == 2560 {
+        let copies = if a.hidden_size == 2560 {
             (local_v * a.hidden_size * 3) / 2
         } else {
             local_v * a.hidden_size * 2
-        }
+        };
+        let unread =
+            if onecat_plan::qwen4_reads_int8_head(a.has_dflash2_selector, local_v, a.hidden_size) {
+                0
+            } else {
+                onecat_plan::int8_head_bytes(local_v, a.hidden_size)
+            };
+        copies.saturating_sub(unread)
     } else {
         0
     };
@@ -296,7 +311,7 @@ pub(super) fn compute_qwen4_kv_budget(a: &Qwen4KvBudgetArgs) -> Qwen4KvBudgetRes
         if use_hc_1hop {
             ((2 * total_layers + 3) * ((a.hidden_size * a.hidden_size) / 2 + 32 * 1024))
                 .min(512 * 1024 * 1024)
-        } else if skip_optional_hc_m8 {
+        } else if skip_optional_hc_m8 || a.hc_in_place {
             0
         } else {
             let lowrank = if a.hidden_size >= 2560 { 320 } else { 256 };
@@ -320,7 +335,12 @@ pub(super) fn compute_qwen4_kv_budget(a: &Qwen4KvBudgetArgs) -> Qwen4KvBudgetRes
         }
     } else {
         256 * 1024 * 1024
-    } + spec_multitier_graph_headroom;
+    } + spec_multitier_graph_headroom
+        + if a.copy_wide {
+            onecat_plan::q4_sampling::WIDE_GRAPH_BYTES
+        } else {
+            0
+        };
     let runtime_and_scratch_bytes = workspace_bytes
         + act_bytes
         + logits_bytes
@@ -329,7 +349,9 @@ pub(super) fn compute_qwen4_kv_budget(a: &Qwen4KvBudgetArgs) -> Qwen4KvBudgetRes
         + moe_router_pack_bytes
         + hc_m8_pack_bytes
         + df_aux_pack_bytes
-        + runtime_graph_headroom;
+        + runtime_graph_headroom
+        + a.clock_reserve
+        + a.link_bytes;
 
     let free_vram_after_base = a
         .usable_vram_bytes

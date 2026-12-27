@@ -507,7 +507,7 @@ bool test_pinned_ring() {
 }
 
 // ---- Test 5: CUDA Graph Capture & Replay ----
-bool test_graph_cache() {
+bool test_graph_cache(bool clock_only = false) {
   OnecatSession sess = nullptr;
   CHECK_OK(onecat_session_create(0, &sess));
   OnecatStream comp_s = onecat_session_compute_stream(sess);
@@ -546,6 +546,44 @@ bool test_graph_cache() {
 
   CHECK_TRUE(std::memcmp(h_in.data(), h_out.data(), kBytes) == 0,
              "CUDA Graph replay produced wrong bytes");
+
+  // The clock must preserve this dependency and must reject a read before replay.
+  constexpr uint64_t kTimed = kBucket + 1;
+  CHECK_OK(onecat_graph_begin_capture(cache, comp_s));
+  CHECK_OK(onecat_memset_async(d_dst, 0, kBytes, comp_s));
+  CHECK_OK(onecat_memcpy_d2d_async(d_dst, d_src, kBytes, comp_s));
+  CHECK_OK(onecat_graph_end_capture_timed(cache, kTimed, comp_s));
+  float us[2] = {};
+  const char* labels[2] = {};
+  size_t count = 0;
+  CHECK_TRUE(onecat_graph_read_times(cache, kTimed, us, labels, 2, &count) ==
+                 ONECAT_ERR_INVALID_ARG, "timing available before launch");
+  for (bool cut : {true, false, true}) {
+    h_in.back() ^= 0x1234u;
+    CHECK_OK(onecat_memcpy_h2d_async(d_src, h_in.data(), kBytes, comp_s));
+    CHECK_OK(cut ? onecat_graph_launch_timed(cache, kTimed, comp_s)
+                 : onecat_graph_launch(cache, kTimed, comp_s));
+    CHECK_OK(onecat_memcpy_d2h_async(h_out.data(), d_dst, kBytes, comp_s));
+    CHECK_OK(onecat_stream_sync(comp_s));
+    CHECK_TRUE(h_in == h_out, "wrong bytes from paired graph");
+    if (cut) {
+      CHECK_OK(onecat_graph_read_times(cache, kTimed, us, labels, 2, &count));
+      CHECK_TRUE(count == 2 && std::strcmp(labels[0], "memset") == 0 &&
+                     std::strcmp(labels[1], "memcpy") == 0 && us[0] >= 0 &&
+                     us[1] > 0, "missing or disordered graph cuts");
+    }
+    CHECK_TRUE(onecat_graph_read_times(cache, kTimed, us, labels, 2, &count) ==
+                   ONECAT_ERR_INVALID_ARG, "stale graph timing reused");
+  }
+
+  if (clock_only) {
+    onecat_graph_cache_destroy(cache);
+    onecat_vram_free(sess, d_dst);
+    onecat_vram_free(sess, d_src);
+    onecat_session_destroy(sess);
+    std::printf("[PASS] paired graph bytes, dependency order and fresh timestamps\n");
+    return true;
+  }
 
   // Measure replay latency.
   constexpr int kIters = 100;
@@ -2541,7 +2579,12 @@ bool test_sm_partition_and_dual_comm(int32_t dev_count) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+  const bool clock_only = argc == 2 && std::strcmp(argv[1], "--round-clock-only") == 0;
+  if (argc > 1 && !clock_only) {
+    std::fprintf(stderr, "usage: test_runtime_comm [--round-clock-only]\n");
+    return 2;
+  }
   std::printf("=== 1Cat-vLLM 2.0.0 L0 Runtime & L1 Comm Test Suite ===\n");
   if (!test_abi_and_error()) {
     return 1;
@@ -2554,6 +2597,13 @@ int main() {
     return 1;
   }
   std::printf("Detected %d CUDA device(s).\n", dev_count);
+  if (clock_only) {
+    if (dev_count != 1) {
+      std::fprintf(stderr, "[INCONCLUSIVE] graph clock needs one visible card\n");
+      return 2;
+    }
+    return test_graph_cache(true) && g_failures == 0 ? 0 : 1;
+  }
   if (dev_count == 0) {
     std::printf("[SKIP] No CUDA GPUs detected; running CPU-only tests.\n");
     if (!test_abort_coordinator()) {

@@ -40,6 +40,8 @@ fn test_mtp_sched_cfg() -> SchedulerRebuildConfig {
         spec_dynamic: false,
         configured_mtp_steps: 0,
         uses_ngram_drafter: false,
+        copy_drafts: false,
+        copy_wide: false,
         tp_size: 1,
         dcp_size: 1,
         eos_token_ids: vec![63],
@@ -152,6 +154,7 @@ fn mtp_round_dispatch_drop_recycles_large_block_table_once_last_arc_drops() {
     let pool: BtRecyclePool = Arc::new(Mutex::new(Vec::new()));
     let disp = Arc::new(MtpRoundDispatch {
         round: MtpRoundInput {
+            clock: None,
             num_seqs: 1,
             mtp_steps: 4,
             last_accepted_tokens: vec![1],
@@ -166,6 +169,7 @@ fn mtp_round_dispatch_drop_recycles_large_block_table_once_last_arc_drops() {
             materialize_logits: false,
             rope_pos_deltas: Vec::new(),
             draft_sampling: Vec::new(),
+            copy_drafts: Vec::new(),
         },
         bucket: Some(1),
         sampling: Vec::new(),

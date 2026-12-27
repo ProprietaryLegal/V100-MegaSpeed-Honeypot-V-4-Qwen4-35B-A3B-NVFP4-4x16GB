@@ -269,7 +269,6 @@ pub async fn onecat_status_handler(State(state): State<ServeState>) -> Json<Valu
     let cfg = state.engine.config();
     let mcfg = state.engine.model_config();
     let startup = state.engine.startup();
-
     let prefix_hit_rate = if st.prefix_cache_total_prompt_tokens > 0 {
         st.prefix_cache_hit_tokens as f64 / st.prefix_cache_total_prompt_tokens as f64
     } else {
@@ -281,21 +280,22 @@ pub async fn onecat_status_handler(State(state): State<ServeState>) -> Json<Valu
         None
     };
     let speculative = build_speculative_status(spec_method, plan.spec_dynamic, &st);
-    let kv_status = build_kv_status(
+    let mut kv_status = build_kv_status(
         &st,
         startup,
         plan.block_size,
         plan.max_context,
         plan.max_concurrency,
     );
-
+    if plan.qwen4_stages.is_some() {
+        kv_status["kv_full_ctx_slots"] = json!(startup.kv_resident.kv_full_ctx_slots);
+    }
     let (expected, paths) = acceleration_paths(&state, st.mtp_steps);
     let accel_total = expected.len();
     let accel_enabled = expected
         .iter()
         .filter(|&&name| paths[name]["enabled"] == true)
         .count();
-
     Json(json!({
         "schema_version": "1cat-status/v1",
         "runtime": "1cat-vllm-v2",

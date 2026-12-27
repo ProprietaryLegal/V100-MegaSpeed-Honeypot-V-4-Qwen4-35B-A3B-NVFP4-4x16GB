@@ -134,6 +134,20 @@ void quantize_row(const __half* x, uint8_t* out) {
   std::memcpy(out + kDim, &s, sizeof(float));
 }
 
+// Rotary rows of a step taken from a table on the host: row t is the table's row
+// of pos[t] + offset. A row no kernel may read (position below 0) is NaN.
+std::vector<float> host_step_rows(const std::vector<float>& table,
+                                  const std::vector<int32_t>& pos, int offset) {
+  std::vector<float> rows(pos.size() * 64, std::nanf(""));
+  for (size_t t = 0; t < pos.size(); ++t) {
+    const int p = pos[t] + offset;
+    if (p >= 0)
+      std::copy_n(table.begin() + static_cast<size_t>(p) * 64, 64,
+                  rows.begin() + t * 64);
+  }
+  return rows;
+}
+
 // ---------------------------------------------------------------------------
 // (1) Pre-index INT8 shard writes vs FP16 rows.
 // ---------------------------------------------------------------------------
@@ -142,7 +156,9 @@ bool run_pre_index(OnecatStream st, int num_tokens, bool write_ring, int codec,
                    const std::vector<__half>& ring, std::vector<uint8_t>& out,
                    size_t out_bytes, Dev& d_qk, Dev& d_qn, Dev& d_kn, Dev& d_cs,
                    Dev& d_pos, Dev& d_qsl, Dev& d_bt, Dev& d_slots,
-                   int num_seqs, int max_pages, size_t ring_elems) {
+                   int num_seqs, int max_pages, size_t ring_elems,
+                   const Dev* iq_rows = nullptr, const Dev* ik_rows = nullptr,
+                   std::vector<uint8_t>* q_out = nullptr) {
   Dev d_ring(ring_elems * sizeof(__half));
   Dev d_out(out_bytes);
   Dev d_q(static_cast<size_t>(num_tokens) * 4 * kDim * sizeof(__half));
@@ -179,8 +195,17 @@ bool run_pre_index(OnecatStream st, int num_tokens, bool write_ring, int codec,
   desc.idx_codec = codec;
   desc.idx_shard_rank = rank;
   desc.idx_shard_count = count;
+  if (iq_rows != nullptr) {
+    desc.cos_sin_cache = iq_rows->p;  // no table: only the step's rows
+    desc.idx_q_rope = iq_rows->p;
+    desc.idx_k_rope = ik_rows->p;
+  }
   CHECK_OK(onecat_attn_qsa_pre_index_fp16(&desc, st));
   CHECK_OK(onecat_stream_sync(st));
+  if (q_out != nullptr) {
+    q_out->assign(d_q.n, 0);
+    CHECK_TRUE(download(*q_out, d_q), "q download");
+  }
   out.assign(out_bytes, 0);
   CHECK_TRUE(download(out, d_out), "out download");
   return true;
@@ -243,6 +268,33 @@ bool test_pre_index_codec(OnecatStream st, int num_tokens, bool write_ring) {
                      fp16_bytes, d_qk, d_qn, d_kn, d_cs, d_pos, d_qsl, d_bt,
                      d_slots, num_seqs, max_pages, ring_elems))
     return false;
+  {
+    // The step's own rotary rows in place of the table.
+    Dev iq(pos.size() * 256), ik(pos.size() * 256);
+    CHECK_TRUE(upload(iq, host_step_rows(cs, pos, 0)) &&
+                   upload(ik, host_step_rows(cs, pos, -3)),
+               "step rows");
+    for (int codec : {0, 1}) {
+      const size_t bytes = static_cast<size_t>(num_blocks) * kGroups *
+                           (codec == 0 ? kFp16Row : kInt8Row);
+      std::vector<uint8_t> from_table, from_rows, q_table, q_rows;
+      if (!run_pre_index(st, num_tokens, write_ring, codec, 0, 0, qk, ring,
+                         from_table, bytes, d_qk, d_qn, d_kn, d_cs, d_pos,
+                         d_qsl, d_bt, d_slots, num_seqs, max_pages, ring_elems,
+                         nullptr, nullptr, &q_table) ||
+          !run_pre_index(st, num_tokens, write_ring, codec, 0, 0, qk, ring,
+                         from_rows, bytes, d_qk, d_qn, d_kn, d_cs, d_pos, d_qsl,
+                         d_bt, d_slots, num_seqs, max_pages, ring_elems, &iq,
+                         &ik, &q_rows))
+        return false;
+      CHECK_TRUE((codec == 1 || from_table == ref) && from_rows == from_table &&
+                     q_rows == q_table,
+                 "the step's rotary rows changed the index (codec %d)", codec);
+      CHECK_TRUE(std::any_of(from_table.begin(), from_table.end(),
+                             [](uint8_t b) { return b != 0xAB; }),
+                 "no index row was written (codec %d)", codec);
+    }
+  }
   const __half* ref_rows = reinterpret_cast<const __half*>(ref.data());
   int written = 0;
   for (int codec : {0, 1}) {

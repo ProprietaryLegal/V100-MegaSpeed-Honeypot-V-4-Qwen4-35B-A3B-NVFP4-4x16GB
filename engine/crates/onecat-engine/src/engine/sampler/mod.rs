@@ -22,6 +22,8 @@ use crate::request::{MAX_TOP_LOGPROBS, SamplingParams, TokenLogprobInfo, TokenMa
 use crate::scheduler::PenaltyHistoryCsr;
 
 mod leviathan;
+pub(crate) mod pp4;
+mod record;
 mod shortlist;
 mod spec;
 use self::shortlist::try_gather_shortlist;
@@ -41,7 +43,7 @@ pub(in crate::engine) const SPARSE_TOPK_PACK_STRIDE: usize =
     sparse_topk_packed_u32_stride(SPARSE_TOPK_K);
 const INIT_HIST_CAP: usize = 16_384;
 const INIT_BIAS_CAP: usize = 1_024;
-pub(crate) const SEED_STEP_MIX: u64 = 0x9E37_79B9_7F4A_7C15;
+pub(crate) const SEED_STEP_MIX: u64 = onecat_models::DraftSamplingSpec::SEED_STEP_MIX;
 
 /// Derives a batch-position-independent deterministic PRNG seed for one sequence from its
 /// `SamplingParams::seed` and its own generation step (`generated_tokens.len() as u64`).
@@ -113,6 +115,7 @@ pub(super) struct Rank0HostBufs {
 }
 
 pub(in crate::engine) struct SamplerBuffers {
+    split_topk: bool,
     pub(in crate::engine) d_out_tokens: DeviceBuffer,
     pub(super) d_temperatures: DeviceBuffer,
     /// Single contiguous rank-0 staging buffer for `[seeds, temps, top_ps, top_ks, min_ps]`.
@@ -147,6 +150,7 @@ pub(in crate::engine) struct SamplerBuffers {
 }
 
 impl SamplerBuffers {
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::engine) fn alloc(
         sess: &Session,
         rank: usize,
@@ -154,6 +158,7 @@ impl SamplerBuffers {
         max_batch: usize,
         max_rows: usize,
         vocab_size: usize,
+        split_topk: bool,
         stream: OnecatStream,
     ) -> Result<Self> {
         let bitmask_words = vocab_size.div_ceil(32).max(1);
@@ -189,6 +194,7 @@ impl SamplerBuffers {
             None
         };
         Ok(Self {
+            split_topk,
             d_out_tokens: sess.alloc_zeroed(max_batch * 4, stream)?,
             d_temperatures: sess.alloc_zeroed(max_batch * 4, stream)?,
             d_spec_params: alloc_r0(rows_cap * 24)?,

@@ -253,6 +253,23 @@ OnecatStatus onecat_hc_up_mix_m8_packed(const void* lora,
                                         int32_t num_tokens,
                                         OnecatStream stream);
 
+// Down + SiLU (+ inject) and up + mix of a hyper-connection (H=2048, 4 branches, rank 256), with
+// the arithmetic of the two m8_packed calls above but on the checkpoint's own matrices, so no
+// packed copy (8.1 MiB each) is needed. Same bytes as the packed calls.
+typedef struct OnecatHcMixInPlaceDesc {
+  const void* x_normed;  // [num_tokens, 8192] FP16
+  const void* w_down;    // [256, 8192] FP16
+  const void* w_inj;     // [4, 8192] FP16, or NULL together with out_inj
+  const void* w_up;      // [8192, 256] FP16
+  void* out_lora;        // [num_tokens, 256] FP16
+  void* out_inj;         // [num_tokens, 4] FP16
+  void* out_hidden;      // [num_tokens, 2048] FP16
+  int32_t num_tokens;
+} OnecatHcMixInPlaceDesc;
+OnecatStatus onecat_hc_mix_m8_in_place(const OnecatHcMixInPlaceDesc* desc, OnecatStream stream);
+// Same in-place matrices and arithmetic. Tiled loads require exactly 8 rows.
+OnecatStatus onecat_hc_mix_m8_tiled(const OnecatHcMixInPlaceDesc* desc, OnecatStream stream);
+
 // ---- Wave-3 Norm / HyperConnection: 1-Hop Fused HCX ----
 typedef struct OnecatHcPack1HopDesc {
   const void* w_down;
@@ -293,6 +310,9 @@ typedef struct OnecatHc1HopDesc {
   bool per_branch_norm;
   bool prepushed;       // ar_combine only
   float eps;
+  int32_t small_program;  // 1: qpn8_mode 1 and 3 share one small program at
+                          // H=2048 and <= 8 rows. 2 overlaps normalization
+                          // with peer loads in these modes at exactly 8 rows.
 } OnecatHc1HopDesc;
 
 OnecatStatus onecat_hc_1hop_ex(const OnecatHc1HopDesc* desc,
@@ -598,6 +618,11 @@ OnecatStatus onecat_spec_selector_lookup_sharded(
 
 OnecatStatus onecat_spec_selector_score_and_walk_greedy(
     const OnecatSpecSelectorDesc* desc, OnecatStream stream);
+
+// Score the same edges, then sample the 16 candidates in ascending token
+// ID order. draws[batch, steps] is on device. Zero selects a greedy row.
+OnecatStatus onecat_spec_selector_score_and_walk_cdf(
+    const OnecatSpecSelectorDesc* desc, const float* draws, OnecatStream stream);
 
 // ---- Multi-Stream Wide Residual, Clamped-ReLU2 & Sigmoid-Bias Top-K Router ----
 OnecatStatus onecat_wide_res_init_fp16(const void* hidden_in, void* streams_out,

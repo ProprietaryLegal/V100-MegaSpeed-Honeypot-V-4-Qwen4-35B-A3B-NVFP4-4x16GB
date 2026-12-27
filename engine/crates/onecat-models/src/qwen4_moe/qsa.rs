@@ -4,12 +4,13 @@
 
 use std::ptr;
 
+use crate::blocks::read_clock::Part;
 use anyhow::Result;
 use onecat_ops::{
     Comm, DeviceMutPtr, DevicePtr, OnecatGemmFp16MultiDesc, OnecatGemmInt8Qpn8Desc,
     OnecatPagedAttnDesc, OnecatQsaDenseDecodeDesc, OnecatQsaFusedPrepDesc, OnecatQsaPreIndexDesc,
-    OnecatQsaScorerDesc, OnecatQsaSparseAttnDesc, OnecatQsaTopkPagesDesc, OnecatStream, Session,
-    attention as ops_attn, linear as ops_linear, norm_hc as ops_hc,
+    OnecatQsaScorerDesc, OnecatQsaSparseAttnDesc, OnecatStream, Session, attention as ops_attn,
+    linear as ops_linear, norm_hc as ops_hc,
 };
 
 use crate::LinearWeight;
@@ -22,82 +23,6 @@ use super::types::{PackedM8Weight, Qwen4AttnWeights, TargetStepPtrs};
 mod decode;
 
 impl Qwen4ExecView<'_> {
-    fn run_qsa_scorer_and_topk_auto(
-        &self,
-        ctx: (&Session, Option<&Comm>),
-        scorer_desc: &OnecatQsaScorerDesc,
-        ptrs: &TargetStepPtrs,
-        dims: (i32, i32, i32, i32, usize, i32),
-        ws: (DeviceMutPtr, usize),
-        stream: OnecatStream,
-    ) -> Result<()> {
-        let (sess, comm) = ctx;
-        let (num_seqs, num_tokens, max_q_len, max_blocks_per_seq, score_bytes, gate_budget) = dims;
-        let (ws_ptr, ws_bytes) = ws;
-        let sh = self.shared;
-        let sc = self.scratch;
-        if (max_q_len <= 8 || num_tokens <= 64)
-            && sh.qsa_indexer_heads == 4
-            && sh.qsa_indexer_dim == 128
-        {
-            return self.run_qsa_gated_scorer_and_topk(
-                sess,
-                comm,
-                scorer_desc,
-                ptrs,
-                num_seqs,
-                num_tokens,
-                max_blocks_per_seq,
-                score_bytes,
-                gate_budget,
-                ws_ptr,
-                ws_bytes,
-                stream,
-            );
-        }
-        if !sh.qsa_index.mode().is_sharded()
-            && score_bytes + 4096 <= ws_bytes
-            && !((sh.tp_size == 2 || sh.tp_size == 4) && comm.is_some() && num_tokens >= 256)
-        {
-            if sh.qsa_indexer_heads == 4 && sh.qsa_indexer_dim == 128 {
-                ops_attn::qsa_index_score_gated(sess, scorer_desc, 0, stream)?;
-            } else {
-                ops_attn::qsa_index_score(sess, scorer_desc, stream)?;
-            }
-            return ops_attn::attn_qsa_scores_to_topk_pages(
-                &OnecatQsaTopkPagesDesc {
-                    scores: ws_ptr.as_const().as_typed_ptr::<f32>(),
-                    token_to_seq: ptrs.tok_to_seq.as_typed_ptr::<i32>(),
-                    query_positions: ptrs.positions.as_typed_ptr::<i32>(),
-                    seq_lens: ptrs.seq_lens.as_typed_ptr::<i32>(),
-                    out_topk_pages: DeviceMutPtr::from_buf(&sc.d_topk_pages)
-                        .as_typed_mut_ptr::<i32>(),
-                    num_seqs,
-                    num_tokens,
-                    max_pages: max_blocks_per_seq,
-                    page_size_idx: sh.qsa_page_size_idx,
-                    block_size: sh.kv_arena.block_size,
-                    topk_num_pages: sh.qsa_topk_num_pages,
-                    ..Default::default()
-                },
-                stream,
-            );
-        }
-        self.run_qsa_prefill_scorer_and_topk(
-            sess,
-            comm,
-            scorer_desc,
-            ptrs,
-            num_seqs,
-            num_tokens,
-            max_blocks_per_seq,
-            score_bytes,
-            ws_ptr,
-            ws_bytes,
-            stream,
-        )
-    }
-
     /// Executes one Qwen4 full/QSA attention block (projections, QK-norm+RoPE+KV write,
     /// indexer scoring/top-K, sparse/dense attention, output gate, and o_proj).
     /// Returns `Some(pw)` when `o_proj` is deferred into the following 1-hop TP4 HCX kernel.
@@ -110,6 +35,7 @@ impl Qwen4ExecView<'_> {
         attn_in_ptr: DevicePtr,
         attn_out_dst: DeviceMutPtr,
         ptrs: &TargetStepPtrs,
+        mapped: Option<DevicePtr>,
         num_seqs: i32,
         num_tokens: i32,
         max_q_len: i32,
@@ -127,7 +53,8 @@ impl Qwen4ExecView<'_> {
         let mut idx_qk_done = false;
         let mut qsa_in_fused = false;
 
-        if self.allow_m8_decode_proj(max_q_len)
+        let decode_proj = self.allow_m8_decode_proj(self.projection_tier(ptrs, max_q_len));
+        if decode_proj
             && num_tokens <= 32
             && let Some(ref pw) = attn.m8_in_proj
         {
@@ -311,14 +238,28 @@ impl Qwen4ExecView<'_> {
             )?;
         }
 
+        self.trace.end(Part::AttentionIn, stream)?;
         let li = attn.kv_layer_idx;
         let kv = &sh.kv_arena.layers[li];
         let ks = DeviceMutPtr::from_opt_buf(kv.k_scales.as_ref());
         let vs = DeviceMutPtr::from_opt_buf(kv.v_scales.as_ref());
         let (kv_slot_mapping, tiered_on) =
-            self.tiered_prepare_kv_write(li, ptrs.slot_mapping, num_tokens, stream)?;
+            self.tiered_prepare_kv_write(li, ptrs.slot_mapping, mapped, num_tokens, stream)?;
         let kv_is_unscaled = !sh.kv_arena.kv_codec_kind.has_scales();
         let use_sparse = attn.indexer.is_some() && max_kv_len > sh.qsa_indexer_budget;
+        let index_projection = |proj: &LinearWeight| {
+            linear_forward_fast(
+                proj,
+                sess,
+                attn_in_ptr,
+                DeviceMutPtr::from_buf(&sc.d_idx_qk_raw),
+                num_tokens,
+                1.0,
+                ws_ptr,
+                ws_bytes,
+                stream,
+            )
+        };
         let can_fuse_qk_pre_idx = !self.has_active_mrope
             && attn.indexer.is_some()
             && max_q_len <= 8
@@ -328,25 +269,17 @@ impl Qwen4ExecView<'_> {
             && sh.qsa_indexer_dim == 128;
         if can_fuse_qk_pre_idx && let Some(ref idx) = attn.indexer {
             if !idx_qk_done {
-                linear_forward_fast(
-                    &idx.qk_proj,
-                    sess,
-                    attn_in_ptr,
-                    DeviceMutPtr::from_buf(&sc.d_idx_qk_raw),
-                    num_tokens,
-                    1.0,
-                    ws_ptr,
-                    ws_bytes,
-                    stream,
-                )?;
+                index_projection(&idx.qk_proj)?;
             }
+            let qk_rope = self.qk_rope(ptrs)?;
+            let idx_rope = self.index_rope()?;
             let prep_desc = OnecatQsaFusedPrepDesc {
                 q: sc.d_qkv.as_mut_ptr(),
                 k: sc.d_k.as_mut_ptr(),
                 v: sc.d_v.as_ptr(),
                 q_norm_w: attn.q_norm_w.as_ptr(),
                 k_norm_w: attn.k_norm_w.as_ptr(),
-                cos_sin_cache: sh.cos_sin_cache.as_ptr(),
+                cos_sin_cache: qk_rope.cos_sin.as_ptr(),
                 positions: ptrs.positions.as_typed_ptr::<i32>(),
                 slot_mapping: kv_slot_mapping.as_typed_ptr::<i32>(),
                 k_cache: kv.k_cache.as_mut_ptr(),
@@ -371,7 +304,9 @@ impl Qwen4ExecView<'_> {
                 rms_eps: sh.rms_eps,
                 gemma_norm: sh.gemma_rms_norm,
                 compute_q: use_sparse,
-                rope_positions: ptrs.rope_positions.as_typed_ptr::<i32>(),
+                rope_positions: qk_rope.positions.as_typed_ptr::<i32>(),
+                idx_q_rope: idx_rope.q_rows.as_ptr(),
+                idx_k_rope: idx_rope.k_rows.as_ptr(),
                 ..sh.fused_prep_base()
             };
             ops_attn::qsa_qk_norm_rope_kv_write_and_pre_index_quant(
@@ -391,26 +326,18 @@ impl Qwen4ExecView<'_> {
                 stream,
             )?;
 
+            self.trace.end(Part::Keys, stream)?;
             if let Some(ref idx) = attn.indexer {
                 if !idx_qk_done {
-                    linear_forward_fast(
-                        &idx.qk_proj,
-                        sess,
-                        attn_in_ptr,
-                        DeviceMutPtr::from_buf(&sc.d_idx_qk_raw),
-                        num_tokens,
-                        1.0,
-                        ws_ptr,
-                        ws_bytes,
-                        stream,
-                    )?;
+                    index_projection(&idx.qk_proj)?;
                 }
+                let idx_rope = self.index_rope()?;
                 ops_attn::attn_qsa_pre_index_fp16(
                     &OnecatQsaPreIndexDesc {
                         qk_raw: sc.d_idx_qk_raw.as_ptr(),
                         q_norm_w: idx.q_norm_w.as_ptr(),
                         k_norm_w: idx.k_norm_w.as_ptr(),
-                        cos_sin_cache: sh.cos_sin_cache.as_ptr(),
+                        cos_sin_cache: idx_rope.cos_sin.as_ptr(),
                         positions: ptrs.positions.as_typed_ptr::<i32>(),
                         query_start_loc: ptrs.q_start.as_typed_ptr::<i32>(),
                         block_table: DevicePtr::from_buf(self.d_block_table).as_typed_ptr::<i32>(),
@@ -429,12 +356,15 @@ impl Qwen4ExecView<'_> {
                         rms_eps: sh.rms_eps,
                         compute_q: use_sparse,
                         write_ring: true,
+                        idx_q_rope: idx_rope.q_rows.as_ptr(),
+                        idx_k_rope: idx_rope.k_rows.as_ptr(),
                         ..sh.pre_index_base()
                     },
                     stream,
                 )?;
             }
         }
+        self.trace.end(Part::IndexPrep, stream)?;
         let pin_w =
             self.tiered_after_kv_write(li, ptrs.slot_mapping, num_tokens, tiered_on, stream)?;
         let resolve_bt = |sparse: bool| {
@@ -687,6 +617,7 @@ impl Qwen4ExecView<'_> {
                     (ws_ptr, ws_bytes),
                     stream,
                 )?;
+                self.order_selected_pages(li, num_tokens, max_blocks_per_seq, stream)?;
                 if let Some(gf) = try_subchunk()? {
                     gate_fused = gf;
                 } else {
@@ -769,14 +700,14 @@ impl Qwen4ExecView<'_> {
 
         let mut attn_oproj_fused_qpn8: Option<&'a PackedM8Weight> = None;
         if can_hcx_after_attn
-            && self.allow_m8_decode_proj(max_q_len)
+            && decode_proj
             && let Some(ref pw) = attn.m8_o_proj
             && ((pw.k == 1024 && pw.n == 2048) || (pw.k == 1536 && pw.n == 2560))
         {
             attn_oproj_fused_qpn8 = Some(pw);
         }
         if attn_oproj_fused_qpn8.is_none() {
-            let m8_o_proj = if self.allow_m8_decode_proj(max_q_len) {
+            let m8_o_proj = if decode_proj {
                 attn.m8_o_proj.as_ref()
             } else {
                 None
@@ -794,6 +725,7 @@ impl Qwen4ExecView<'_> {
                 stream,
             )?;
         }
+        self.trace.end(Part::AttentionOut, stream)?;
         Ok(attn_oproj_fused_qpn8)
     }
 }

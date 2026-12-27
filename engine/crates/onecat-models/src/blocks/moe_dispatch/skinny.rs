@@ -61,6 +61,8 @@ pub struct SkinnyMoeCommonArgs {
     pub shared_inter: i32,
     pub top_k: i32,
     pub swiglu_limit: f32,
+    /// NVFP4, up to 8 rows: the rolled gate and up program (the same bytes out).
+    pub small_w13: bool,
 }
 
 /// Prepacked FP8 QPN8 weights for single-pass Skinny MoE.
@@ -75,6 +77,7 @@ pub struct SkinnyMoeFp8Weights {
 /// Prepacked NVFP4 QPN2/VEC4 weights for single-pass Skinny MoE.
 #[derive(Debug, Clone, Copy)]
 pub struct SkinnyMoeNvfp4Weights {
+    pub solo_w2: bool,
     pub w13_qcodes: DevicePtr,
     pub w13_qscales: DevicePtr,
     pub w13_gscales: DevicePtr,
@@ -215,10 +218,16 @@ pub fn run_skinny_nvfp4_single_pass(
             top_k: args.top_k,
             swiglu_limit: args.swiglu_limit,
             vec4_interleaved: w.vec4_interleaved,
+            small_program: i32::from(args.small_w13),
         },
         stream,
     )?;
-    ops_moe::moe_skinny_nvfp4_w2(
+    let down = if w.solo_w2 {
+        ops_moe::moe_skinny_nvfp4_w2_solo
+    } else {
+        ops_moe::moe_skinny_nvfp4_w2
+    };
+    down(
         &OnecatMoeSkinnyNvfp4W2Desc {
             p2p_ll_handle: if direct_hcx_push {
                 args.p2p_ll_handle

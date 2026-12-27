@@ -243,6 +243,25 @@ OnecatStatus launch_hcx_1hop_mbatch(const Hcx1HopArgs& args,
                                     int32_t num_tokens, int32_t qpn8_mode,
                                     cudaStream_t cu_stream);
 
+// OnecatHc1HopDesc::small_program covers the two steps every layer runs, at the
+// widths of one chat's writing round. Asked for H=2048, LORA=256, HC=4 only.
+constexpr bool hcx_1hop_takes_small_program(int32_t small_program,
+                                            int32_t qpn8_mode, int32_t rows) {
+  return small_program == 1 && (qpn8_mode == 1 || qpn8_mode == 3) && rows <= 8;
+}
+
+constexpr bool hcx_1hop_takes_overlap(int32_t program, int32_t mode, int32_t rows) {
+  return program == 2 && rows == 8 && (mode == 1 || mode == 3);
+}
+
+// The H=2048, LORA=256, HC=4 step at args.M <= 8 (hc_1hop_tp4.cu).
+OnecatStatus launch_hcx_1hop_m8(const Hcx1HopArgs& args, int32_t qpn8_mode,
+                                int32_t small_program, cudaStream_t stream);
+
+// One program for qpn8_mode 1 (fuse_oproj) and 3 at args.M <= 8 (hc_1hop_tp4_slim.cu).
+OnecatStatus launch_hcx_1hop_slim(const Hcx1HopArgs& args, bool fuse_oproj,
+                                  bool overlap, cudaStream_t stream);
+
 OnecatStatus launch_hcx_1hop_h2560(const OnecatHc1HopDesc* desc,
                                    const HcxTp4LlBufs& bufs,
                                    cudaStream_t cu_stream);

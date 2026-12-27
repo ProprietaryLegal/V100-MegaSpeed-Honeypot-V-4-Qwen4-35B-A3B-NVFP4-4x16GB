@@ -5,6 +5,7 @@
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero env lookups. lmem == 0.
 
 #include "hc_common.cuh"
+#include <climits>
 
 namespace {
 
@@ -402,6 +403,62 @@ __global__ __launch_bounds__(32, 8) void spec_selector_walk_greedy_kernel(
   }
 }
 
+// One lane per candidate. Keep the original column number as the predecessor
+// for the next edge. Only the draft uses these sums. The target's sampling
+// order and all its filters remain in tp_merge_topk_and_sample_kernel.
+__global__ __launch_bounds__(32, 8) void spec_selector_walk_cdf_kernel(
+    const float* __restrict__ scores, const int32_t* __restrict__ ids,
+    const float* __restrict__ draws, int32_t* __restrict__ out, int steps) {
+  constexpr unsigned mask = 0xffffu;
+  const int lane = threadIdx.x;
+  if (lane >= 16) return;
+  int prev = 0;
+  for (int j = 0; j < steps; ++j) {
+    const int row = blockIdx.x * steps + j;
+    const int id = __ldg(ids + row * 16 + lane);
+    const float u = __ldg(draws + row);
+    const float raw = __ldg(scores + (row * 16 + prev) * 16 + lane);
+    const float score = isnan(raw) ? kSelNegInf : raw;
+    float best = score;
+    int col = lane;
+#pragma unroll
+    for (int d = 8; d; d >>= 1) {
+      const float other = __shfl_xor_sync(mask, best, d, 16);
+      const int c = __shfl_xor_sync(mask, col, d, 16);
+      if (sel_better(other, c, best, col)) {
+        best = other;
+        col = c;
+      }
+    }
+    if (u > 0 && isfinite(best)) {
+      const float weight = expf(score - best);
+      float sum = 0, through = 0;
+#pragma unroll
+      for (int c = 0; c < 16; ++c) {
+        const float w = __shfl_sync(mask, weight, c, 16);
+        const int token = __shfl_sync(mask, id, c, 16);
+        sum += w;
+        if (token <= id) through += w;
+      }
+      // Same accumulation order for every lane. The largest ID has
+      // through == sum, so a positive finite row always has a winner.
+      int first = through >= u * sum ? id : INT_MAX;
+      col = lane;
+#pragma unroll
+      for (int d = 8; d; d >>= 1) {
+        const int token = __shfl_xor_sync(mask, first, d, 16);
+        const int c = __shfl_xor_sync(mask, col, d, 16);
+        if (token < first || (token == first && c < col)) {
+          first = token;
+          col = c;
+        }
+      }
+    }
+    prev = col;
+    if (lane == col) out[row] = id;
+  }
+}
+
 }  // namespace
 
 extern "C" {
@@ -575,6 +632,27 @@ OnecatStatus onecat_spec_selector_score_and_walk_greedy(
     return check_kernel_launch("spec_selector_walk_greedy");
   }
   return ONECAT_OK;
+}
+
+OnecatStatus onecat_spec_selector_score_and_walk_cdf(
+    const OnecatSpecSelectorDesc* desc, const float* draws, OnecatStream stream) {
+  if (!desc || !draws || !desc->out_draft_ids || desc->top_k != 16 ||
+      desc->batch_size <= 0 || desc->steps <= 0 ||
+      desc->batch_size > (INT_MAX / 256) / desc->steps) {
+    onecat::detail::set_last_error("onecat_spec_selector_score_and_walk_cdf: invalid args");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  onecat::detail::ScopedDevice guard(onecat::detail::unwrap_stream_device(stream));
+  if (guard.err != cudaSuccess)
+    return onecat::detail::check_cuda(guard.err, "selector CDF walk");
+  OnecatSpecSelectorDesc edges = *desc;
+  edges.out_draft_ids = nullptr;  // Score only.
+  OnecatStatus st = onecat_spec_selector_score_and_walk_greedy(&edges, stream);
+  if (st != ONECAT_OK) return st;
+  spec_selector_walk_cdf_kernel<<<desc->batch_size, 32, 0,
+      onecat::detail::unwrap_stream(stream)>>>(
+      desc->out_scores, desc->candidate_ids, draws, desc->out_draft_ids, desc->steps);
+  return check_kernel_launch("spec_selector_walk_cdf");
 }
 
 }  // extern "C"

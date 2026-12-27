@@ -2,6 +2,7 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Qwen4-MoE QSA prefill indexer scoring & top-K selection (safe Rust).
 
+use crate::blocks::read_clock::Part;
 use anyhow::{Result, bail};
 use onecat_ops::attention as ops_attn;
 use onecat_ops::comm as ops_comm;
@@ -16,6 +17,82 @@ use super::shared::Qwen4ExecView;
 use super::types::{Qwen4AttnWeights, TargetStepPtrs};
 
 impl Qwen4ExecView<'_> {
+    pub(super) fn run_qsa_scorer_and_topk_auto(
+        &self,
+        ctx: (&Session, Option<&Comm>),
+        scorer_desc: &OnecatQsaScorerDesc,
+        ptrs: &TargetStepPtrs,
+        dims: (i32, i32, i32, i32, usize, i32),
+        ws: (DeviceMutPtr, usize),
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let (sess, comm) = ctx;
+        let (num_seqs, num_tokens, max_q_len, max_blocks_per_seq, score_bytes, gate_budget) = dims;
+        let (ws_ptr, ws_bytes) = ws;
+        let sh = self.shared;
+        let sc = self.scratch;
+        if (max_q_len <= 8 || num_tokens <= 64)
+            && sh.qsa_indexer_heads == 4
+            && sh.qsa_indexer_dim == 128
+        {
+            return self.run_qsa_gated_scorer_and_topk(
+                sess,
+                comm,
+                scorer_desc,
+                ptrs,
+                num_seqs,
+                num_tokens,
+                max_blocks_per_seq,
+                score_bytes,
+                gate_budget,
+                ws_ptr,
+                ws_bytes,
+                stream,
+            );
+        }
+        if !sh.qsa_index.mode().is_sharded()
+            && score_bytes + 4096 <= ws_bytes
+            && !((sh.tp_size == 2 || sh.tp_size == 4) && comm.is_some() && num_tokens >= 256)
+        {
+            if sh.qsa_indexer_heads == 4 && sh.qsa_indexer_dim == 128 {
+                ops_attn::qsa_index_score_gated(sess, scorer_desc, 0, stream)?;
+            } else {
+                ops_attn::qsa_index_score(sess, scorer_desc, stream)?;
+            }
+            return ops_attn::attn_qsa_scores_to_topk_pages(
+                &OnecatQsaTopkPagesDesc {
+                    scores: ws_ptr.as_const().as_typed_ptr::<f32>(),
+                    token_to_seq: ptrs.tok_to_seq.as_typed_ptr::<i32>(),
+                    query_positions: ptrs.positions.as_typed_ptr::<i32>(),
+                    seq_lens: ptrs.seq_lens.as_typed_ptr::<i32>(),
+                    out_topk_pages: DeviceMutPtr::from_buf(&sc.d_topk_pages)
+                        .as_typed_mut_ptr::<i32>(),
+                    num_seqs,
+                    num_tokens,
+                    max_pages: max_blocks_per_seq,
+                    page_size_idx: sh.qsa_page_size_idx,
+                    block_size: sh.kv_arena.block_size,
+                    topk_num_pages: sh.qsa_topk_num_pages,
+                    ..Default::default()
+                },
+                stream,
+            );
+        }
+        self.run_qsa_prefill_scorer_and_topk(
+            sess,
+            comm,
+            scorer_desc,
+            ptrs,
+            num_seqs,
+            num_tokens,
+            max_blocks_per_seq,
+            score_bytes,
+            ws_ptr,
+            ws_bytes,
+            stream,
+        )
+    }
+
     /// Applies QK-RMSNorm + 3D M-RoPE (multimodal prefill) or 1D RoPE (text/decode) + KV write.
     pub(super) fn run_qk_norm_rope_or_mrope_kv_write(
         &self,
@@ -37,6 +114,7 @@ impl Qwen4ExecView<'_> {
                 sh.kv_arena.kv_codec_kind.as_str()
             );
         }
+        let rope = self.qk_rope(ptrs)?;
         if self.has_active_mrope {
             let mrope_desc = OnecatQkNormMropeKvDesc {
                 q: sc.d_qkv.as_mut_ptr(),
@@ -44,8 +122,8 @@ impl Qwen4ExecView<'_> {
                 v: sc.d_v.as_ptr(),
                 q_norm_w: attn.q_norm_w.as_ptr(),
                 k_norm_w: attn.k_norm_w.as_ptr(),
-                cos_sin_cache: sh.cos_sin_cache.as_ptr(),
-                mrope_positions: self.mrope_positions_ptr.as_typed_ptr::<i32>(),
+                cos_sin_cache: rope.cos_sin.as_ptr(),
+                mrope_positions: rope.positions.as_typed_ptr::<i32>(),
                 slot_mapping: slot_mapping.as_typed_ptr::<i32>(),
                 k_cache: kv.k_cache.as_mut_ptr(),
                 v_cache: kv.v_cache.as_mut_ptr(),
@@ -74,8 +152,8 @@ impl Qwen4ExecView<'_> {
                 v: sc.d_v.as_ptr(),
                 q_norm_w: attn.q_norm_w.as_ptr(),
                 k_norm_w: attn.k_norm_w.as_ptr(),
-                cos_sin_cache: sh.cos_sin_cache.as_ptr(),
-                positions: ptrs.rope_positions.as_typed_ptr::<i32>(),
+                cos_sin_cache: rope.cos_sin.as_ptr(),
+                positions: rope.positions.as_typed_ptr::<i32>(),
                 slot_mapping: slot_mapping.as_typed_ptr::<i32>(),
                 k_cache: kv.k_cache.as_mut_ptr(),
                 v_cache: kv.v_cache.as_mut_ptr(),
@@ -347,6 +425,7 @@ impl Qwen4ExecView<'_> {
                 } else {
                     ops_attn::qsa_index_score(sess, &sub_scorer, stream)?;
                 }
+                self.trace.end(Part::IndexScore, stream)?;
                 ops_attn::attn_qsa_scores_to_topk_pages(
                     &OnecatQsaTopkPagesDesc {
                         scores: ws_ptr.as_const().as_typed_ptr::<f32>(),
@@ -364,6 +443,7 @@ impl Qwen4ExecView<'_> {
                     },
                     stream,
                 )?;
+                self.trace.end(Part::IndexTop, stream)?;
                 local_off += sub_t;
             }
             ops_comm::all_gather(
@@ -374,6 +454,7 @@ impl Qwen4ExecView<'_> {
                 OnecatDtype::ONECAT_DTYPE_INT32,
                 stream,
             )?;
+            self.trace.end(Part::IndexGather, stream)?;
         } else if score_bytes + 4096 <= ws_bytes {
             if sh.qsa_indexer_heads == 4 && sh.qsa_indexer_dim == 128 {
                 ops_attn::qsa_index_score_gated(sess, scorer_desc, 0, stream)?;

@@ -538,6 +538,7 @@ mod tests {
             top_k: 0,
             min_p: 0.005,
             seed: 42,
+            request_seed: 42,
         };
         let mut ids = [-1i32; STOCHASTIC_DRAFT_TOPK];
         let mut probs = [0.0f32; STOCHASTIC_DRAFT_TOPK];
@@ -569,6 +570,7 @@ mod tests {
             top_k: 2,
             min_p: 0.0,
             seed: 99,
+            request_seed: 99,
         };
         let mut ids = [-1i32; STOCHASTIC_DRAFT_TOPK];
         let mut probs = [0.0f32; STOCHASTIC_DRAFT_TOPK];
@@ -606,6 +608,7 @@ mod tests {
             top_k: 0,
             min_p: 0.0,
             seed: 7,
+            request_seed: 7,
         };
         let mut ids = [-1i32; STOCHASTIC_DRAFT_TOPK];
         let mut probs = [0.0f32; STOCHASTIC_DRAFT_TOPK];

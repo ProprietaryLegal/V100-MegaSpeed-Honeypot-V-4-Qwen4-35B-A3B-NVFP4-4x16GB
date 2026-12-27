@@ -11,9 +11,40 @@ use crate::{
     MTP_DRAFT_GRAPH_BASE, MTP_SYNC_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE, MtpRoundInput, spec_graph_key,
 };
 
-use super::Qwen4MoeRank;
+use super::{
+    Qwen4MoeRank,
+    round_clock::{Lap, Point::*},
+};
 
 impl Qwen4MoeRank {
+    #[inline]
+    pub(super) fn max_spec_steps(&self) -> usize {
+        self.dflash2
+            .as_ref()
+            .map(|d| d.shared.steps)
+            .or_else(|| self.mtp.as_ref().map(|m| m.shared.steps))
+            .unwrap_or(0)
+    }
+
+    #[inline]
+    pub(super) fn active_capture_k(&self) -> usize {
+        self.capture_width(self.capture_spec_k, self.max_spec_steps())
+    }
+
+    #[inline]
+    pub(super) fn dflash2_ref(&self) -> Result<&super::DFlash2State> {
+        self.dflash2
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Qwen4 DFlash2 state not initialized"))
+    }
+
+    #[inline]
+    pub(super) fn dflash2_mut(&mut self) -> Result<&mut super::DFlash2State> {
+        self.dflash2
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("Qwen4 DFlash2 state not initialized"))
+    }
+
     pub(super) fn execute_mtp_round_impl(
         &mut self,
         sess: &Session,
@@ -33,6 +64,38 @@ impl Qwen4MoeRank {
                 stream,
             );
         }
+        if let Some(ticket) = &round.clock {
+            let mut clock = self
+                .round_clock
+                .take()
+                .ok_or_else(|| anyhow::anyhow!("rank clock absent"))?;
+            let result = self.run_round::<true>(
+                sess,
+                comm,
+                graph_cache,
+                round,
+                bucket_size,
+                stream,
+                Some(clock.begin(ticket)),
+            );
+            self.round_clock = Some(clock);
+            return result;
+        }
+        self.run_round::<false>(sess, comm, graph_cache, round, bucket_size, stream, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_round<const TIMED: bool>(
+        &mut self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        graph_cache: &GraphCache,
+        round: &MtpRoundInput,
+        bucket_size: Option<usize>,
+        stream: OnecatStream,
+        sample: Option<Lap<'_>>,
+    ) -> Result<(Vec<i32>, Vec<i32>)> {
+        let mut lap = if TIMED { sample } else { None };
         self.step_io.has_active_mrope = false;
         let actual_b = round.num_seqs as usize;
         let graph_bit = self.active_graph_key_bit();
@@ -40,12 +103,29 @@ impl Qwen4MoeRank {
         let (k, k1, eff_b, use_graph, draft_key, verify_key, sync_key, sub_key) = {
             let df = self.dflash2_ref()?;
             let max_k = df.shared.steps;
-            let k = (round.mtp_steps as usize).clamp(1, max_k);
+            let wide = round.mtp_steps == 15 && df.sampling.copy_wide;
+            anyhow::ensure!(
+                !wide
+                    || (actual_b == 1
+                        && max_k == 7
+                        && bucket_size == Some(1)
+                        && !round.materialize_logits
+                        && round.copy_drafts.len() == 1
+                        && self.shared.gdn_pool.wide_history()
+                        && df.ring.is_some()),
+                "COPY_WIDE requires one greedy copied row and replay history"
+            );
+            let k = if wide {
+                15
+            } else {
+                (round.mtp_steps as usize).clamp(1, max_k)
+            };
             let k1 = k + 1;
             let use_graph = bucket_size.is_some_and(|b| {
                 b <= df.shared.max_batch
-                    && graph_cache
-                        .has(spec_graph_key(MTP_DRAFT_GRAPH_BASE, b, k, max_k) | graph_bit)
+                    && (wide
+                        || graph_cache
+                            .has(spec_graph_key(MTP_DRAFT_GRAPH_BASE, b, k, max_k) | graph_bit))
                     && graph_cache
                         .has(spec_graph_key(MTP_VERIFY_GRAPH_BASE, b, k, max_k) | graph_bit)
             });
@@ -122,6 +202,16 @@ impl Qwen4MoeRank {
                 }
             }
             df.h_df_meta_slab[4 * s + eff_b] = (eff_b * k1) as i32;
+            if df.sampling.coupled {
+                super::coupled::stage_draws(
+                    &mut df.h_df_meta_slab[3 * s..4 * s],
+                    actual_b,
+                    eff_b,
+                    k,
+                    &round.draft_sampling,
+                    round.materialize_logits,
+                )?;
+            }
 
             let overlapped_df_h2d = df.prev_round_synced_async;
             df.prev_round_synced_async = false;
@@ -131,6 +221,9 @@ impl Qwen4MoeRank {
                 stream
             };
 
+            if let Some(l) = &mut lap {
+                l.mark(Metadata, upload_stream)?;
+            }
             if let Some(r) = &mut df.ring {
                 r.draft(
                     Some(round),
@@ -219,14 +312,72 @@ impl Qwen4MoeRank {
                     && df.long_verify_l1_39_graphs.has_bucket(sub_key)
             };
 
-        // 2. Run DFlash2 draft forward + greedy argmax (both captured inside MTP_DRAFT_GRAPH!)
+        // 2. The draft graph includes the candidate walk, including any coupled draws.
         let use_short_graph = use_graph
             && self.shared.qsa_indexer_budget > 0
             && self.shared.graph_max_kv_len > self.shared.qsa_indexer_budget
             && round.max_kv_len <= self.shared.qsa_indexer_budget;
 
         let can_capture_greedy_lm = self.lm_head.can_capture_argmax(comm);
+        if lap.is_some() {
+            anyhow::ensure!(
+                use_split_verify
+                    && actual_b == 1
+                    && eff_b == 1
+                    && k == self.max_spec_steps()
+                    && graph_bit == 0
+                    && sub_bit == 0
+                    && can_capture_greedy_lm
+                    && !round.materialize_logits
+                    && round.copy_drafts.is_empty()
+                    && graph_cache.has(sync_key)
+                    && self.ple_scratch.is_some()
+                    && (self.shared.tp_size == 1 || self.lm_head.is_sharded()),
+                "round clock requires greedy split graphs on the main stream"
+            );
+        }
+        if k == 15 {
+            let ready = use_split_verify && can_capture_greedy_lm && graph_cache.has(sync_key);
+            self.check_wide_graphs(ready, use_short_graph, sub_key)?;
+        }
+        if self.shared.rank == 0 {
+            tracing::debug!(target: "onecat_engine::copy_price",
+                "COPY_GRAPH b={} k={} split={} sync={}", eff_b, k, use_split_verify, graph_cache.has(sync_key));
+        }
         let mut verify_lm_head_done = false;
+        let proposal = super::copy_drafts::Proposal::plan(
+            &round.copy_drafts,
+            actual_b,
+            k,
+            self.lm_head.vocab_size,
+        )?;
+        if use_split_verify {
+            self.dflash2_ref()?.ver_meta_safe_ev.record(stream)?;
+        }
+        self.spec_timer.mark_start(sess, stream)?;
+        // Keep the draft ring's slot mapping above and the target-tap context
+        // writes below, even when every live row can skip the neural forward.
+        if proposal.needs_model() {
+            if let Some(l) = &mut lap {
+                l.draft(graph_cache, draft_key, stream)?;
+            } else if use_graph {
+                graph_cache.launch(draft_key, stream)?;
+            } else {
+                self.forward_dflash2_draft_inner(
+                    sess,
+                    comm,
+                    eff_b,
+                    k,
+                    round.max_kv_len,
+                    dst_stride as i32,
+                    stream,
+                )?;
+            }
+        }
+        if !round.copy_drafts.is_empty() {
+            proposal.upload(self.dflash2_mut()?, eff_b, k, stream)?;
+        }
+        self.spec_timer.mark_after_draft(stream)?;
         if use_split_verify {
             // Zero-Bubble Overlapped Draft -> Verify Layer-0 pipeline:
             //   1. `stream`: ver_meta_safe_ev -> MTP_DRAFT_GRAPH -> draft_ids_ready_ev
@@ -235,10 +386,6 @@ impl Qwen4MoeRank {
             //   4. `copy_stream` + CPU (hidden inside ~160 us Layer-0!): D2H draft_ids -> PLE ngram + H2D
             //   5. `stream`: wait ple.h2d_done (already ready!) -> verify_l1_39_graph
             let copy_stream = sess.copy_stream();
-            self.dflash2_ref()?.ver_meta_safe_ev.record(stream)?;
-            self.spec_timer.mark_start(sess, stream)?;
-            graph_cache.launch(draft_key, stream)?;
-            self.spec_timer.mark_after_draft(stream)?;
             self.dflash2_ref()?.draft_ids_ready_ev.record(stream)?;
 
             // Build `h_ver_meta_slab` on CPU while `MTP_DRAFT_GRAPH` runs on GPU.
@@ -274,12 +421,22 @@ impl Qwen4MoeRank {
 
                 // Queue Layer-0 Verify (includes captured scatter) directly behind Draft on `stream` (ZERO host bubble!).
                 ops_mem::stream_wait_event(stream, &df.ver_meta_h2d_done_ev)?;
-                df.verify_l0_graphs.launch_bucket(sub_key, stream)?;
+                if let Some(l) = &mut lap {
+                    l.target(&df.verify_l0_graphs, sub_key, stream, None)?;
+                } else {
+                    df.verify_l0_graphs.launch_bucket(sub_key, stream)?;
+                }
 
                 // Queue D2H of `actual_b * k` drafted IDs on `copy_stream` (waits for `draft_ids_ready_ev`).
                 ops_mem::stream_wait_event(copy_stream, &df.draft_ids_ready_ev)?;
+                if let Some(l) = &mut lap {
+                    l.mark(DraftCopy, copy_stream)?;
+                }
                 df.d_draft_out_ids
                     .copy_to_host_slice(&mut df.h_draft_ids[..actual_b * k], copy_stream)?;
+                if let Some(l) = &mut lap {
+                    l.mark(DraftCopied, copy_stream)?;
+                }
                 s
             };
 
@@ -291,6 +448,9 @@ impl Qwen4MoeRank {
                 self.shared.ple.as_deref(),
                 self.ple_scratch.as_mut(),
             ) {
+                if let Some(l) = &mut lap {
+                    l.ple_begin();
+                }
                 ple.prepare_split_verify_embeddings(
                     ple_scratch,
                     &round.last_accepted_tokens[..actual_b],
@@ -301,10 +461,19 @@ impl Qwen4MoeRank {
                     k,
                     copy_stream,
                     || {
+                        if let Some(l) = &mut lap {
+                            l.ple_mark(2)?;
+                        }
                         ops_mem::stream_sync(copy_stream)?;
+                        if let Some(l) = &mut lap {
+                            l.ple_mark(3)?;
+                        }
                         Ok(&df.h_draft_ids[..actual_b * k])
                     },
                 )?;
+                if let Some(l) = &mut lap {
+                    l.ple_mark(4)?;
+                }
             } else {
                 ops_mem::stream_sync(copy_stream)?;
             }
@@ -331,31 +500,20 @@ impl Qwen4MoeRank {
                     df.long_verify_l1_39_graphs.launch_bucket(sub_key, stream)?;
                 }
             } else {
-                if use_short_graph && df.short_verify_l1_39_graphs.has_bucket(sub_key) {
-                    df.short_verify_l1_39_graphs
-                        .launch_bucket(sub_key, stream)?;
+                let short = use_short_graph && df.short_verify_l1_39_graphs.has_bucket(sub_key);
+                let tail = if short {
+                    &df.short_verify_l1_39_graphs
                 } else {
-                    df.long_verify_l1_39_graphs.launch_bucket(sub_key, stream)?;
+                    &df.long_verify_l1_39_graphs
+                };
+                if let Some(l) = &mut lap {
+                    l.target(tail, sub_key, stream, Some(short))?;
+                } else {
+                    tail.launch_bucket(sub_key, stream)?;
                 }
                 verify_lm_head_done = can_capture_greedy_lm;
             }
         } else {
-            self.spec_timer.mark_start(sess, stream)?;
-            if use_graph {
-                graph_cache.launch(draft_key, stream)?;
-            } else {
-                self.forward_dflash2_draft_inner(
-                    sess,
-                    comm,
-                    eff_b,
-                    k,
-                    round.max_kv_len,
-                    dst_stride as i32,
-                    stream,
-                )?;
-            }
-            self.spec_timer.mark_after_draft(stream)?;
-
             // Read drafted tokens to host (needed for PLE ngram lookup + return value)
             {
                 let df = self.dflash2_mut()?;
@@ -403,6 +561,7 @@ impl Qwen4MoeRank {
                         stream,
                         ple_stream,
                         ple_async,
+                        Default::default(),
                     )?;
                 }
 
@@ -468,8 +627,6 @@ impl Qwen4MoeRank {
                     stream,
                 )?;
             }
-            // Leave sync_launched_in_round = false so execute_mtp_sync runs MTP_SYNC_GRAPH
-            // after GPU sparse rejection sampling returns accepted tokens (zero host bubble!).
             self.spec_timer.mark_after_verify(stream)?;
             return Ok((out_drafts, Vec::new()));
         }
@@ -501,7 +658,13 @@ impl Qwen4MoeRank {
         // independent of accepted tokens!) with `copy_stream` verify-ID D2H, host verification,
         // and next-round scheduling: eliminates D2H serialization before MTP_SYNC_GRAPH!
         if use_graph && graph_cache.has(sync_key) {
+            if let Some(l) = &mut lap {
+                l.mark(Sync, stream)?;
+            }
             graph_cache.launch(sync_key, stream)?;
+            if let Some(l) = &mut lap {
+                l.mark(AfterSync, stream)?;
+            }
         } else {
             let (pos_ptr, slot_ptr) = {
                 let df = self.dflash2_ref()?;
@@ -524,11 +687,20 @@ impl Qwen4MoeRank {
             if sync_verify_on_host {
                 if rank == 0 || lm_sharded {
                     ops_mem::stream_wait_event(copy_stream, &df.verify_lm_done_ev)?;
+                    if let Some(l) = &mut lap {
+                        l.mark(VerifyCopy, copy_stream)?;
+                    }
                     df.d_verify_out_ids
                         .copy_to_host_slice(&mut df.h_verify_ids[..actual_b * k1], copy_stream)?;
+                    if let Some(l) = &mut lap {
+                        l.mark(VerifyCopied, copy_stream)?;
+                    }
                     df.verify_ids_done.record(copy_stream)?;
                 } else {
                     df.verify_ids_done.record(stream)?;
+                }
+                if let Some(l) = lap {
+                    l.rotate(rank, df, graph_cache, draft_key, sub_key)?;
                 }
                 df.verify_ids_done.sync()?;
                 if rank == 0 || lm_sharded {
@@ -537,6 +709,9 @@ impl Qwen4MoeRank {
                     vec![0i32; actual_b * k1]
                 }
             } else {
+                if let Some(l) = lap {
+                    l.rotate(rank, df, graph_cache, draft_key, sub_key)?;
+                }
                 Vec::new()
             }
         };
@@ -560,8 +735,9 @@ fn fill_verify_meta_slab(
     let dummy_gdn_slot = gdn_pool.dummy_slot;
     let phys_dummy_gdn_slot = gdn_pool.phys_dummy_slot;
     gdn_pool.begin_verify_round_shared(k1);
-    let use_gdn_replay =
-        gdn_pool.verify_replay_enabled() && eff_b <= df.shared.max_batch && k1 <= 8;
+    let use_gdn_replay = gdn_pool.verify_replay_enabled()
+        && eff_b <= df.shared.max_batch
+        && (k1 <= 8 || (k1 == 16 && eff_b == 1 && gdn_pool.wide_history()));
     let s = df.meta_slot_elems;
 
     for i in 0..actual_b {

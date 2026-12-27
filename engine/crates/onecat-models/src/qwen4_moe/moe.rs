@@ -5,7 +5,7 @@
 
 use std::ptr;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use onecat_ops::linear as ops_linear;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::moe as ops_moe;
@@ -289,6 +289,13 @@ impl Qwen4ExecView<'_> {
         match mlp {
             MoeOrDenseMlp::Dense { gate_up, down } => {
                 let dense_inter = gate_up.out_features() / 2;
+                let need = (num_tokens as usize) * (dense_inter as usize) * 2;
+                if sc.d_gate_up.len() < 2 * need || sc.d_mlp_mid.len() < need {
+                    bail!(
+                        "dense MLP layer is {dense_inter} columns wide a card, the step buffers hold {}: config.json must name intermediate_size",
+                        self.shared.inter_local
+                    );
+                }
                 linear_forward_fast(
                     gate_up,
                     sess,
@@ -594,6 +601,7 @@ impl Qwen4ExecView<'_> {
         next_after_mlp_hc: Option<&HcWeights>,
         next_tap_idx: Option<usize>,
         next_blk_dst: DeviceMutPtr,
+        passage: Option<&mut super::pp4::Passage>,
         sp_hc_active: bool,
         sp_hc_graph_safe: bool,
         sp_row_start: usize,
@@ -646,6 +654,17 @@ impl Qwen4ExecView<'_> {
             DevicePtr::from_buf(&sc.d_hidden)
         };
 
+        // Observe TP1 here, or hand the same operands to the next local stage.
+        if let Some(p) = passage
+            && p.after_mlp(layer_idx, sc, src_ptr, num_tokens, stream)?
+        {
+            return Ok(PostMlpHcState {
+                hc_mix_done: false,
+                hc_norm_done: false,
+                hc_inj_done: false,
+                hc_mix_in_tap: None,
+            });
+        }
         if sh.use_hc {
             let hcx_mode = if out_in_moe_buf && moe_ar_prepushed {
                 3
@@ -718,13 +737,16 @@ impl Qwen4ExecView<'_> {
                     stream,
                 )?
             } else {
-                self.all_reduce_and_hc_combine_from(
+                let done = self.all_reduce_and_hc_combine_from(
                     comm,
                     src_ptr,
                     next_after_mlp_hc,
                     num_tokens,
                     stream,
-                )?
+                )?;
+                self.trace
+                    .end(crate::blocks::read_clock::Part::Hc, stream)?;
+                done
             };
             Ok(PostMlpHcState {
                 hc_mix_done: false,

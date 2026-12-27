@@ -2,7 +2,7 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Quantized LM-Head builders (Bounded W8A8, HotVocab NVFP4 QPN2, QPN8/QPN4).
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use onecat_ops::comm as ops_comm;
 use onecat_ops::linear as ops_linear;
 use onecat_ops::lm_head as ops_lm_head;
@@ -195,27 +195,12 @@ pub fn pack_qpn8_qpn4_lm_heads(
     };
 
     let qpn4 = if enable_qpn4 {
-        match (
-            sess.alloc_buffer(((vocab_local as usize) * (hidden_size as usize)) / 2),
-            sess.alloc_buffer(((hidden_size as usize) / 64) * (vocab_local as usize) * 2),
-        ) {
-            (Ok(codes), Ok(scales_f16)) => {
-                ops_linear::int4_qpn4_quant_pack_fp16(
-                    lm_head_fp16,
-                    DeviceMutPtr::from_buf(&codes),
-                    DeviceMutPtr::from_buf(&scales_f16),
-                    vocab_local,
-                    hidden_size,
-                    stream,
-                )?;
-                Some(PackedQpnWeight {
-                    codes,
-                    scales_f16,
-                    n: vocab_local,
-                    k: hidden_size,
-                })
+        match alloc_qpn4_copy(sess, vocab_local, hidden_size) {
+            Ok(copy) => {
+                fill_qpn4_copy(lm_head_fp16, &copy, stream)?;
+                Some(copy)
             }
-            _ => {
+            Err(_) => {
                 warn!(
                     vocab_local,
                     "insufficient VRAM headroom for INT4-QPN4 LM head; using INT8-QPN8 certify"
@@ -228,6 +213,46 @@ pub fn pack_qpn8_qpn4_lm_heads(
     };
 
     Ok((qpn8, qpn4))
+}
+
+fn alloc_qpn4_copy(sess: &Session, n: i32, k: i32) -> Result<PackedQpnWeight> {
+    let (rows, cols) = (n as usize, k as usize);
+    Ok(PackedQpnWeight {
+        codes: sess.alloc_buffer(rows * cols / 2)?,
+        scales_f16: sess.alloc_buffer(cols / 64 * rows * 2)?,
+        n,
+        k,
+    })
+}
+
+fn fill_qpn4_copy(
+    lm_head_fp16: DevicePtr,
+    copy: &PackedQpnWeight,
+    stream: OnecatStream,
+) -> Result<()> {
+    ops_linear::int4_qpn4_quant_pack_fp16(
+        lm_head_fp16,
+        DeviceMutPtr::from_buf(&copy.codes),
+        DeviceMutPtr::from_buf(&copy.scales_f16),
+        copy.n,
+        copy.k,
+        stream,
+    )?;
+    Ok(())
+}
+
+/// Packs the INT4-QPN4 copy of an FP16 LM head; no room for it is an error.
+pub(super) fn pack_qpn4_copy(
+    sess: &Session,
+    lm_head_fp16: DevicePtr,
+    vocab_local: i32,
+    hidden_size: i32,
+    stream: OnecatStream,
+) -> Result<PackedQpnWeight> {
+    let copy = alloc_qpn4_copy(sess, vocab_local, hidden_size)
+        .context("no room for the INT4 copy of the LM head")?;
+    fill_qpn4_copy(lm_head_fp16, &copy, stream)?;
+    Ok(copy)
 }
 
 /// Packs a vocab-owned FP16 LM head into INT4-QPN4 (`N % 32 == 0, K % 64 == 0`) in TP lockstep

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
-// Modified by 1CatAI. Incorporated vLLM portions retain Apache-2.0. See NOTICE.
+// Modified by 1CatAI, and by PLI Labs in 2026. Incorporated vLLM portions retain Apache-2.0. See NOTICE.
 // 1Cat-vLLM 2.0.0 — Internal shared NVLink P2P structs, PTX helpers & launchers (SM70).
 // SILICON HYGIENE: Zero local-memory spill (lmem == 0), <= 64 regs, 100% AOT sm_70.
 #pragma once
@@ -18,6 +18,12 @@
 #include <vector>
 
 namespace onecat::comm {
+
+struct HostRelay;
+OnecatStatus host_sum_rows(OnecatComm comm, const void* send, void* recv,
+                           size_t count, OnecatStream stream);
+OnecatStatus host_sum_bulk(OnecatComm comm, const void* send, void* recv,
+                           size_t count, OnecatStream stream);
 
 // SM count visible to `cu_stream` on `device_id` (a Green Context partition's share, else the
 // device total). Fails when the device cannot be queried.
@@ -243,11 +249,22 @@ struct CopyPath {
     size_t stage_bytes = 0;
     void* host = nullptr;  // pinned copy of the rank's input that the peers read
     size_t host_bytes = 0;
+    const void* send = nullptr;  // input of the current scatter-mode call, for peers that reach it
     Handles handles;
   };
   Slot slot[kMaxStreams][kMaxP2PRanks];
   const Slot* published[kMaxP2PRanks] = {};  // slot each rank uses in the current call
   bool enabled[kMaxP2PRanks] = {};
+  // Scatter mode (`onecat_comm_set_copy_scatter`), with or without peer access: each rank fetches
+  // only the slice it sums, and the all-gathers use the copy engines too.
+  bool scatter[kMaxP2PRanks] = {};
+  // Per-device mappings of the group's short-row relay, null until explicitly enabled.
+  void* host_sum[kMaxP2PRanks] = {};
+  bool host_sum_long[kMaxP2PRanks] = {};
+  // One writer per rank, observed by that same thread in the native test.
+  uint64_t bulk_completions[kMaxP2PRanks] = {};
+  std::mutex relay_mu;
+  std::shared_ptr<HostRelay> relay;
   // Set by every rank once a call failed after the peers may have queued copies that read its host
   // buffer: later calls refuse the copy path instead of reusing buffers those copies may still read.
   bool failed[kMaxP2PRanks] = {};

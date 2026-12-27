@@ -1,14 +1,24 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
-// Modified by 1CatAI. Incorporated vLLM portions retain Apache-2.0. See NOTICE.
+// Modified by 1CatAI, and by PLI Labs in 2026. Incorporated vLLM portions retain Apache-2.0. See NOTICE.
 // 1Cat-vLLM 2.0.0 — L2 mHC M8 Packed & 1-Hop TP4 FP16 Weight Packers (SM70).
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero env lookups. lmem == 0.
 
+#include "runtime/launch_checks.hpp"
 #include "hc_common.cuh"
+#include "hc_m8_weights.hpp"
+#include "hc_tiles.cuh"
+
+namespace tiles = onecat::sm70::hc_tiles;
 
 namespace {
 
 using onecat::sm70::hc_detail::fast_sigmoid_f32;
 using onecat::sm70::hc_detail::silu_f32;
+using onecat::sm70::hc_detail::hc_m8_slot_to_col16;
+using HcDownPacked = onecat::sm70::hc_detail::HcDownPacked<__half>;
+using HcDownInPlace = onecat::sm70::hc_detail::HcDownInPlace<__half>;
+using HcUpPacked = onecat::sm70::hc_detail::HcUpPacked<__half>;
+using HcUpInPlace = onecat::sm70::hc_detail::HcUpInPlace<__half>;
 
 // ============================================================================
 // 10c. Packed M8 mHC Decode Kernels (absorbed from v1.6.1 dflash2_fp16_m8):
@@ -17,10 +27,6 @@ using onecat::sm70::hc_detail::silu_f32;
 //      - w_up_packed:   [128, 4, 16, 16, 16] FP16 (Tile=16, exact m8n8k4 perm)
 //      ~800 GB/s HBM2 (~5.4 us each -> -1.17 ms/rd across 81 mHC ops on C=1!)
 // ============================================================================
-
-__device__ __forceinline__ int hc_m8_slot_to_col16(int slot) {
-  return (slot & 3) | ((slot & 4) << 1) | ((slot & 8) >> 1);
-}
 
 __global__ __launch_bounds__(256, 4) void hc_pack_m8_down_inj_kernel(
     const __half* __restrict__ w_down, const __half* __restrict__ w_inj,
@@ -84,12 +90,11 @@ __global__ __launch_bounds__(256, 4) void hc_pack_m8_up_kernel(
 __device__ float g_hc_down_part[4][33][8][8];
 __device__ unsigned g_hc_down_cnt[33];
 
-__global__ __launch_bounds__(256, 4) void hc_down_silu_inj_m8_packed_kernel(
-    const __half* __restrict__ x_normed,
-    const __half* __restrict__ w_down_packed, __half* __restrict__ out_lora,
+template <typename Weights, bool Tiled = false>
+__device__ __forceinline__ void hc_down_silu_inj_m8_body(
+    const __half* __restrict__ x_normed, const Weights weights, __half* __restrict__ out_lora,
     __half* __restrict__ out_inj, int m) {
   constexpr int kK = 8192;
-  constexpr int kGroups = 512;
   constexpr int kLora = 256;
   constexpr int kSplitZ = 4;
   constexpr int kSplit = 32;  // 8 warps * 4 splits/warp (Tile=8)
@@ -113,32 +118,39 @@ __global__ __launch_bounds__(256, 4) void hc_down_silu_inj_m8_packed_kernel(
       (row < m) ? (x_normed + static_cast<size_t>(row) * kK) : nullptr;
 
   float accum[2][8] = {};
+  if constexpr (Tiled) {
+    tiles::down(accum, x_normed, weights.w_down, weights.w_inj);
+  } else {
 #pragma unroll
-  for (int i = 0; i < 4; ++i) {
-    const int group = begin + i;
-    const __half* wp =
-        w_down_packed +
-        ((static_cast<size_t>(tile) * kGroups + group) * 8 + slot) * 16;
-    const uint4 w0 = __ldcs(reinterpret_cast<const uint4*>(wp));
-    const uint4 w1 = __ldcs(reinterpret_cast<const uint4*>(wp + 8));
-    uint4 a0 = make_uint4(0u, 0u, 0u, 0u);
-    uint4 a1 = make_uint4(0u, 0u, 0u, 0u);
-    if (x_row != nullptr) {
-      const __half* x = x_row + group * 16;
-      a0 = __ldg(reinterpret_cast<const uint4*>(x));
-      a1 = __ldg(reinterpret_cast<const uint4*>(x + 8));
+    for (int i = 0; i < 4; ++i) {
+      const int group = begin + i;
+      const __half* wp = weights.at(tile, group, slot);
+      uint4 w0 = make_uint4(0u, 0u, 0u, 0u);
+      uint4 w1 = make_uint4(0u, 0u, 0u, 0u);
+      if (!Weights::kHasHoles || wp != nullptr) {
+        w0 = __ldcs(reinterpret_cast<const uint4*>(wp));
+        w1 = __ldcs(reinterpret_cast<const uint4*>(wp + 8));
+      }
+      uint4 a0 = make_uint4(0u, 0u, 0u, 0u);
+      uint4 a1 = make_uint4(0u, 0u, 0u, 0u);
+      if (x_row != nullptr) {
+        const __half* x = x_row + group * 16;
+        a0 = __ldg(reinterpret_cast<const uint4*>(x));
+        a1 = __ldg(reinterpret_cast<const uint4*>(x + 8));
+      }
+      HC_MMA_8N8K4(accum[0], a0.x, a0.y, w0.x, w0.y);
+      HC_MMA_8N8K4(accum[1], a0.z, a0.w, w0.z, w0.w);
+      HC_MMA_8N8K4(accum[0], a1.x, a1.y, w1.x, w1.y);
+      HC_MMA_8N8K4(accum[1], a1.z, a1.w, w1.z, w1.w);
     }
-    HC_MMA_8N8K4(accum[0], a0.x, a0.y, w0.x, w0.y);
-    HC_MMA_8N8K4(accum[1], a0.z, a0.w, w0.z, w0.w);
-    HC_MMA_8N8K4(accum[0], a1.x, a1.y, w1.x, w1.y);
-    HC_MMA_8N8K4(accum[1], a1.z, a1.w, w1.z, w1.w);
   }
 
 #pragma unroll
   for (int i = 0; i < 8; ++i) {
     const int out_row = (i & 2) + ((lane & 16) ? 4 : 0) + (lane & 1);
     const int out_col = (i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2);
-    partials[split][out_row * 8 + out_col] = accum[0][i] + accum[1][i];
+    const int index = out_row * 8 + out_col;
+    partials[split][Tiled ? tiles::down_part(split, index) : index] = accum[0][i] + accum[1][i];
   }
   __syncthreads();
 
@@ -148,7 +160,7 @@ __global__ __launch_bounds__(256, 4) void hc_down_silu_inj_m8_packed_kernel(
     float sum = 0.0f;
 #pragma unroll
     for (int s = 0; s < kSplit; ++s) {
-      sum += partials[s][tid];
+      sum += partials[s][Tiled ? tiles::down_part(s, tid) : tid];
     }
     asm volatile("st.global.cg.f32 [%0], %1;"
                  :
@@ -195,8 +207,23 @@ __global__ __launch_bounds__(256, 4) void hc_down_silu_inj_m8_packed_kernel(
   }
 }
 
-__global__ __launch_bounds__(256, 4) void hc_up_mix_m8_packed_kernel(
-    const __half* __restrict__ lora, const __half* __restrict__ w_up_packed,
+__global__ __launch_bounds__(256, 4) void hc_down_silu_inj_m8_packed_kernel(
+    const __half* __restrict__ x_normed,
+    const __half* __restrict__ w_down_packed, __half* __restrict__ out_lora,
+    __half* __restrict__ out_inj, int m) {
+  hc_down_silu_inj_m8_body(x_normed, HcDownPacked{w_down_packed}, out_lora, out_inj, m);
+}
+
+__global__ __launch_bounds__(256, 4) void hc_down_silu_inj_m8_in_place_kernel(
+    const __half* __restrict__ x_normed, const __half* __restrict__ w_down,
+    const __half* __restrict__ w_inj, __half* __restrict__ out_lora,
+    __half* __restrict__ out_inj, int m) {
+  hc_down_silu_inj_m8_body(x_normed, HcDownInPlace{w_down, w_inj}, out_lora, out_inj, m);
+}
+
+template <typename Weights, bool Tiled = false>
+__device__ __forceinline__ void hc_up_mix_m8_body(
+    const __half* __restrict__ lora, const Weights weights,
     const __half* __restrict__ x_normed, __half* __restrict__ out_hidden,
     int m) {
   constexpr int kHidden = 2048;
@@ -218,28 +245,29 @@ __global__ __launch_bounds__(256, 4) void hc_up_mix_m8_packed_kernel(
 
   const __half* x_row =
       (row < m) ? (lora + static_cast<size_t>(row) * kLora) : nullptr;
-  const size_t wb_base =
-      (static_cast<size_t>(tile_idx) * 4 + b) * 16;
 
   float accum[2][8] = {};
+  if constexpr (Tiled) {
+    tiles::up(accum, lora, weights.w_up);
+  } else {
 #pragma unroll
-  for (int i = 0; i < 4; ++i) {
-    const int group = begin + i;
-    const __half* wp =
-        w_up_packed + ((wb_base + group) * 16 + slot) * 16;
-    const uint4 w0 = __ldcs(reinterpret_cast<const uint4*>(wp));
-    const uint4 w1 = __ldcs(reinterpret_cast<const uint4*>(wp + 8));
-    uint4 a0 = make_uint4(0u, 0u, 0u, 0u);
-    uint4 a1 = make_uint4(0u, 0u, 0u, 0u);
-    if (x_row != nullptr) {
-      const __half* x = x_row + group * 16;
-      a0 = __ldg(reinterpret_cast<const uint4*>(x));
-      a1 = __ldg(reinterpret_cast<const uint4*>(x + 8));
+    for (int i = 0; i < 4; ++i) {
+      const int group = begin + i;
+      const __half* wp = weights.at(tile_idx, b, group, slot);
+      const uint4 w0 = __ldcs(reinterpret_cast<const uint4*>(wp));
+      const uint4 w1 = __ldcs(reinterpret_cast<const uint4*>(wp + 8));
+      uint4 a0 = make_uint4(0u, 0u, 0u, 0u);
+      uint4 a1 = make_uint4(0u, 0u, 0u, 0u);
+      if (x_row != nullptr) {
+        const __half* x = x_row + group * 16;
+        a0 = __ldg(reinterpret_cast<const uint4*>(x));
+        a1 = __ldg(reinterpret_cast<const uint4*>(x + 8));
+      }
+      HC_MMA_8N8K4(accum[0], a0.x, a0.y, w0.x, w0.y);
+      HC_MMA_8N8K4(accum[1], a0.z, a0.w, w0.z, w0.w);
+      HC_MMA_8N8K4(accum[0], a1.x, a1.y, w1.x, w1.y);
+      HC_MMA_8N8K4(accum[1], a1.z, a1.w, w1.z, w1.w);
     }
-    HC_MMA_8N8K4(accum[0], a0.x, a0.y, w0.x, w0.y);
-    HC_MMA_8N8K4(accum[1], a0.z, a0.w, w0.z, w0.w);
-    HC_MMA_8N8K4(accum[0], a1.x, a1.y, w1.x, w1.y);
-    HC_MMA_8N8K4(accum[1], a1.z, a1.w, w1.z, w1.w);
   }
 
   const int tile_quad = quad & 1;
@@ -247,8 +275,8 @@ __global__ __launch_bounds__(256, 4) void hc_up_mix_m8_packed_kernel(
   for (int i = 0; i < 8; ++i) {
     const int out_row = (i & 2) + ((lane & 16) ? 4 : 0) + (lane & 1);
     const int out_col = (i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2);
-    s_part[b][split][out_row * 16 + tile_quad * 8 + out_col] =
-        accum[0][i] + accum[1][i];
+    const int index = out_row * 16 + tile_quad * 8 + out_col;
+    s_part[b][split][Tiled ? tiles::up_part(split, index) : index] = accum[0][i] + accum[1][i];
   }
   __syncthreads();
 
@@ -259,8 +287,10 @@ __global__ __launch_bounds__(256, 4) void hc_up_mix_m8_packed_kernel(
     float sum = 0.0f;
 #pragma unroll
     for (int br = 0; br < 4; ++br) {
-      const float gb = s_part[br][0][tid] + s_part[br][1][tid] +
-                       s_part[br][2][tid] + s_part[br][3][tid];
+      const int even = Tiled ? tiles::up_part(0, tid) : tid;
+      const int odd = Tiled ? tiles::up_part(1, tid) : tid;
+      const float gb = s_part[br][0][even] + s_part[br][1][odd] +
+                       s_part[br][2][even] + s_part[br][3][odd];
       const float xb = __half2float(__ldg(
           x_normed + (static_cast<size_t>(rr) * 4 + br) * kHidden + gcol));
       sum = fmaf(fast_sigmoid_f32(__half2float(__float2half_rn(gb))), xb, sum);
@@ -270,6 +300,33 @@ __global__ __launch_bounds__(256, 4) void hc_up_mix_m8_packed_kernel(
   }
 }
 
+__global__ __launch_bounds__(256, 4) void hc_up_mix_m8_packed_kernel(
+    const __half* __restrict__ lora, const __half* __restrict__ w_up_packed,
+    const __half* __restrict__ x_normed, __half* __restrict__ out_hidden,
+    int m) {
+  hc_up_mix_m8_body(lora, HcUpPacked{w_up_packed}, x_normed, out_hidden, m);
+}
+
+__global__ __launch_bounds__(256, 4) void hc_up_mix_m8_in_place_kernel(
+    const __half* __restrict__ lora, const __half* __restrict__ w_up,
+    const __half* __restrict__ x_normed, __half* __restrict__ out_hidden,
+    int m) {
+  hc_up_mix_m8_body(lora, HcUpInPlace{w_up}, x_normed, out_hidden, m);
+}
+
+// Two blocks per SM fit the SM70 shared-memory and register limits.
+// Keep the old MMA and both FP32 reduction orders, including the existing
+// process-global split counters owned by the main decode stream.
+__global__ __launch_bounds__(256, 2) void hc_tiles_down_kernel(
+    const __half* x, const __half* down, const __half* inject, __half* lora, __half* out_inj) {
+  hc_down_silu_inj_m8_body<HcDownInPlace, true>(
+      x, HcDownInPlace{down, inject}, lora, out_inj, 8);
+}
+
+__global__ __launch_bounds__(256, 2) void hc_tiles_up_kernel(
+    const __half* lora, const __half* up, const __half* x, __half* hidden) {
+  hc_up_mix_m8_body<HcUpInPlace, true>(lora, HcUpInPlace{up}, x, hidden, 8);
+}
 
 __global__ __launch_bounds__(256, 4) void hc_pack_1hop_down_fp16_kernel(
     const __half* __restrict__ w_down, uint4* __restrict__ dst_wd_fp16,
@@ -464,7 +521,9 @@ __global__ __launch_bounds__(256, 4) void hc_pack_1hop_up_generic_kernel(
 
 extern "C" {
 
-OnecatStatus onecat_hc_pack_m8_weights(const void* w_down, const void* w_inj,
+extern "C++" {
+template <bool CheckOnly>
+static OnecatStatus dispatch_pack_m8_weights(const void* w_down, const void* w_inj,
                                        void* dst_down_packed, const void* w_up,
                                        void* dst_up_packed,
                                        OnecatStream stream) {
@@ -473,6 +532,7 @@ OnecatStatus onecat_hc_pack_m8_weights(const void* w_down, const void* w_inj,
     onecat::detail::set_last_error("onecat_hc_pack_m8_weights: null pointer");
     return ONECAT_ERR_INVALID_ARG;
   }
+  if constexpr (CheckOnly) return ONECAT_OK;
   onecat::detail::ScopedDevice dev_guard(
       onecat::detail::unwrap_stream_device(stream));
   if (dev_guard.err != cudaSuccess) {
@@ -497,7 +557,21 @@ OnecatStatus onecat_hc_pack_m8_weights(const void* w_down, const void* w_inj,
                                     "onecat_hc_pack_m8_weights(up)");
 }
 
-OnecatStatus onecat_hc_down_silu_inj_m8_packed(
+OnecatStatus onecat::preflight::hc_pack_m8_weights(const void* w_down, const void* w_inj, void* dst_down_packed, const void* w_up, void* dst_up_packed) {
+  return dispatch_pack_m8_weights<true>(w_down, w_inj, dst_down_packed, w_up, dst_up_packed, nullptr);
+}
+}  // extern "C++"
+
+OnecatStatus onecat_hc_pack_m8_weights(const void* w_down, const void* w_inj,
+                                       void* dst_down_packed, const void* w_up,
+                                       void* dst_up_packed,
+                                       OnecatStream stream) {
+  return dispatch_pack_m8_weights<false>(w_down, w_inj, dst_down_packed, w_up, dst_up_packed, stream);
+}
+
+extern "C++" {
+template <bool CheckOnly>
+static OnecatStatus dispatch_down_silu_inj_m8_packed(
     const void* x_normed, const void* w_down_packed, void* out_lora,
     void* out_inj, int32_t num_tokens, bool has_inj, OnecatStream stream) {
   if (num_tokens < 0) {
@@ -512,6 +586,7 @@ OnecatStatus onecat_hc_down_silu_inj_m8_packed(
         "onecat_hc_down_silu_inj_m8_packed: null pointer");
     return ONECAT_ERR_INVALID_ARG;
   }
+  if constexpr (CheckOnly) return ONECAT_OK;
   onecat::detail::ScopedDevice dev_guard(
       onecat::detail::unwrap_stream_device(stream));
   if (dev_guard.err != cudaSuccess) {
@@ -537,7 +612,20 @@ OnecatStatus onecat_hc_down_silu_inj_m8_packed(
   return ONECAT_OK;
 }
 
-OnecatStatus onecat_hc_up_mix_m8_packed(const void* lora,
+OnecatStatus onecat::preflight::hc_down_silu_inj_m8_packed( const void* x_normed, const void* w_down_packed, void* out_lora, void* out_inj, int32_t num_tokens, bool has_inj) {
+  return dispatch_down_silu_inj_m8_packed<true>(x_normed, w_down_packed, out_lora, out_inj, num_tokens, has_inj, nullptr);
+}
+}  // extern "C++"
+
+OnecatStatus onecat_hc_down_silu_inj_m8_packed(
+    const void* x_normed, const void* w_down_packed, void* out_lora,
+    void* out_inj, int32_t num_tokens, bool has_inj, OnecatStream stream) {
+  return dispatch_down_silu_inj_m8_packed<false>(x_normed, w_down_packed, out_lora, out_inj, num_tokens, has_inj, stream);
+}
+
+extern "C++" {
+template <bool CheckOnly>
+static OnecatStatus dispatch_up_mix_m8_packed(const void* lora,
                                         const void* w_up_packed,
                                         const void* x_normed, void* out_hidden,
                                         int32_t num_tokens,
@@ -553,6 +641,7 @@ OnecatStatus onecat_hc_up_mix_m8_packed(const void* lora,
     onecat::detail::set_last_error("onecat_hc_up_mix_m8_packed: null pointer");
     return ONECAT_ERR_INVALID_ARG;
   }
+  if constexpr (CheckOnly) return ONECAT_OK;
   onecat::detail::ScopedDevice dev_guard(
       onecat::detail::unwrap_stream_device(stream));
   if (dev_guard.err != cudaSuccess) {
@@ -577,9 +666,90 @@ OnecatStatus onecat_hc_up_mix_m8_packed(const void* lora,
   return ONECAT_OK;
 }
 
+OnecatStatus onecat::preflight::hc_up_mix_m8_packed(const void* lora, const void* w_up_packed, const void* x_normed, void* out_hidden, int32_t num_tokens) {
+  return dispatch_up_mix_m8_packed<true>(lora, w_up_packed, x_normed, out_hidden, num_tokens, nullptr);
+}
+}  // extern "C++"
 
-OnecatStatus onecat_hc_pack_1hop_fp16_weights(const OnecatHcPack1HopDesc* desc,
-                                              OnecatStream stream) {
+OnecatStatus onecat_hc_up_mix_m8_packed(const void* lora,
+                                        const void* w_up_packed,
+                                        const void* x_normed, void* out_hidden,
+                                        int32_t num_tokens,
+                                        OnecatStream stream) {
+  return dispatch_up_mix_m8_packed<false>(lora, w_up_packed, x_normed, out_hidden, num_tokens, stream);
+}
+
+
+static OnecatStatus mix_in_place(const OnecatHcMixInPlaceDesc* desc, OnecatStream stream,
+                                 bool tiled) {
+  const char* kName = tiled ? "onecat_hc_mix_m8_tiled" : "onecat_hc_mix_m8_in_place";
+  if (desc == nullptr || desc->num_tokens < 0) {
+    onecat::detail::set_last_error("%s: null desc or negative num_tokens", kName);
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (desc->num_tokens == 0) return ONECAT_OK;
+  if (desc->x_normed == nullptr || desc->w_down == nullptr || desc->w_up == nullptr ||
+      desc->out_lora == nullptr || desc->out_hidden == nullptr ||
+      ((desc->w_inj == nullptr) != (desc->out_inj == nullptr))) {
+    onecat::detail::set_last_error("%s: null pointer", kName);
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  const uintptr_t bits =
+      reinterpret_cast<uintptr_t>(desc->x_normed) | reinterpret_cast<uintptr_t>(desc->w_down) |
+      reinterpret_cast<uintptr_t>(desc->w_inj) | reinterpret_cast<uintptr_t>(desc->w_up) |
+      reinterpret_cast<uintptr_t>(desc->out_lora);
+  if ((bits & 15u) != 0u) {
+    onecat::detail::set_last_error("%s: weights and activations must be 16-byte aligned", kName);
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  onecat::detail::ScopedDevice dev_guard(onecat::detail::unwrap_stream_device(stream));
+  if (dev_guard.err != cudaSuccess) return onecat::detail::check_cuda(dev_guard.err, kName);
+  cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
+  const auto* x = static_cast<const __half*>(desc->x_normed);
+  auto* lora = static_cast<__half*>(desc->out_lora);
+  auto* inj = static_cast<__half*>(desc->out_inj);
+  auto* hidden = static_cast<__half*>(desc->out_hidden);
+  if (tiled) {
+    hc_tiles_down_kernel<<<dim3(inj != nullptr ? 33u : 32u, 4u), 256, 0, cu_stream>>>(
+        x, static_cast<const __half*>(desc->w_down), static_cast<const __half*>(desc->w_inj),
+        lora, inj);
+    auto status = onecat::detail::check_cuda(cudaGetLastError(), kName);
+    if (status != ONECAT_OK) return status;
+    hc_tiles_up_kernel<<<128u, 256, 0, cu_stream>>>(
+        lora, static_cast<const __half*>(desc->w_up), x, hidden);
+    return onecat::detail::check_cuda(cudaGetLastError(), kName);
+  }
+  for (int32_t off = 0; off < desc->num_tokens; off += 8) {
+    const int32_t m = (desc->num_tokens - off > 8) ? 8 : (desc->num_tokens - off);
+    const auto* x_off = x + static_cast<size_t>(off) * 8192;
+    auto* lora_off = lora + static_cast<size_t>(off) * 256;
+    hc_down_silu_inj_m8_in_place_kernel<<<dim3(inj != nullptr ? 33u : 32u, 4u), 256, 0,
+                                          cu_stream>>>(
+        x_off, static_cast<const __half*>(desc->w_down), static_cast<const __half*>(desc->w_inj),
+        lora_off, inj != nullptr ? inj + static_cast<size_t>(off) * 4 : nullptr, m);
+    hc_up_mix_m8_in_place_kernel<<<128u, 256, 0, cu_stream>>>(
+        lora_off, static_cast<const __half*>(desc->w_up), x_off,
+        hidden + static_cast<size_t>(off) * 2048, m);
+  }
+  return onecat::detail::check_cuda(cudaGetLastError(), kName);
+}
+
+OnecatStatus onecat_hc_mix_m8_in_place(const OnecatHcMixInPlaceDesc* desc, OnecatStream stream) {
+  return mix_in_place(desc, stream, false);
+}
+
+OnecatStatus onecat_hc_mix_m8_tiled(const OnecatHcMixInPlaceDesc* desc, OnecatStream stream) {
+  if (!desc || desc->num_tokens != 8) {
+    onecat::detail::set_last_error("onecat_hc_mix_m8_tiled requires exactly eight rows");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  return mix_in_place(desc, stream, true);
+}
+
+extern "C++" {
+template <bool kCheckOnly>
+static OnecatStatus dispatch_pack_hc(const OnecatHcPack1HopDesc* desc,
+    OnecatStream stream) {
   if (desc == nullptr) {
     onecat::detail::set_last_error(
         "onecat_hc_pack_1hop_fp16_weights: null desc");
@@ -599,6 +769,7 @@ OnecatStatus onecat_hc_pack_1hop_fp16_weights(const OnecatHcPack1HopDesc* desc,
         "onecat_hc_pack_1hop_fp16_weights: invalid argument");
     return ONECAT_ERR_INVALID_ARG;
   }
+  if constexpr (kCheckOnly) return ONECAT_OK;
   onecat::detail::ScopedDevice dev_guard(
       onecat::detail::unwrap_stream_device(stream));
   if (dev_guard.err != cudaSuccess) {
@@ -693,6 +864,16 @@ OnecatStatus onecat_hc_pack_1hop_fp16_weights(const OnecatHcPack1HopDesc* desc,
       lora_dim, hc_count);
   return onecat::detail::check_cuda(
       cudaGetLastError(), "onecat_hc_pack_1hop_fp16_weights(generic_up)");
+}
+
+OnecatStatus onecat::preflight::pack_hc(const OnecatHcPack1HopDesc* desc) {
+  return dispatch_pack_hc<true>(desc, nullptr);
+}
+}  // extern "C++"
+
+OnecatStatus onecat_hc_pack_1hop_fp16_weights(const OnecatHcPack1HopDesc* desc,
+                                              OnecatStream stream) {
+  return dispatch_pack_hc<false>(desc, stream);
 }
 
 }  // extern "C"
