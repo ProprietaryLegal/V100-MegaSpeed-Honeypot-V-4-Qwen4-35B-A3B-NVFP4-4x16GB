@@ -1,0 +1,197 @@
+# Qwen4-35B-A3B on four 16 GB Tesla V100s
+
+Nick Mermiges, Esq., [PLI Labs](https://proprietarylegal.com/labs.html)
+
+**Without NVLink it reads up to 9,750 tokens a second and writes prose, law and code at 186 to 251; 1CatRT v2.1.0 reads up to 1,240 and writes 172 to 199.** With NVLink it is as fast as 1CatRT v2.1.0 on ordinary text, not faster: it reads up to 16,700 and writes 428 to 541. What is better there: an answer that repeats something from far back in the chat comes 2.1 times as fast, and 20 % more chat fits on the cards.
+
+**Measured on four 32 GB V100s, each held to 16,144 MiB, which is what the driver gives on a real 16 GB card. We have not run it on real 16 GB cards.**
+
+This is [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) in [RadixArk's NVFP4 weights](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) with [Inco AI's DFlash 2 drafter](https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2), served by [1CatRT](https://github.com/1CatAI/1CatRT) with our changes on top. It calls tools, serves several chats at once, and takes up to 262,144 tokens in one of them. With NVLink it takes text and pictures and keeps 1,238,320 tokens of chat on the cards. Without NVLink it takes text only and keeps 673,520, unless you choose the second way below.
+
+| The same four cards | This build | 1CatRT v2.1.0 |
+|---|---:|---:|
+| Without NVLink, layers split, reading 149,200 new tokens | **9,750** | 1,230 |
+| Without NVLink, layers split, writing prose, law and code in a chat of about 1,000 tokens | **219** | 186 |
+| Without NVLink, layers split, repeating a passage from 55,000 tokens back | 222 | 222 |
+| Without NVLink, layers split, room for chats, tokens | 673,520 | 1,082,576 |
+| Without NVLink, `LAYOUT=tensor`, reading 149,200 new tokens | **2,340** | 1,230 |
+| Without NVLink, `LAYOUT=tensor`, writing prose, law and code in a chat of about 1,000 tokens | **245** | 186 |
+| Without NVLink, `LAYOUT=tensor`, repeating a passage from 55,000 tokens back | **618** | 222 |
+| Without NVLink, `LAYOUT=tensor`, room for chats, tokens | **1,321,808** | 1,082,576 |
+| With NVLink, reading 115,400 new tokens | **16,700** | 16,400 |
+| With NVLink, writing prose, law and code in a chat of about 1,000 tokens | **480** | 479 |
+| With NVLink, repeating a passage from 225,000 tokens back (one run) | **1,180** | 580 |
+| With NVLink, room for chats, tokens | **1,238,320** | 1,028,016 |
+
+Without NVLink there are two ways, and [you can choose](RUNNING.md#without-nvlink):
+
+- **Layers split over the cards.** The scripts take this one. It reads 2.5 to 4.2 times as fast as the other and writes more with four chats at once. It cannot take pictures, and it does not copy guesses from the chat: a passage from 55,000 tokens back comes at 222 tokens a second, as in 1CatRT v2.1.0; `LAYOUT=tensor` gives 618. With one or two chats of 8,000 tokens it writes no faster than v2.1.0: 142 and 233 tokens a second against 146 and 241. It keeps less chat on the cards than v2.1.0.
+- **`LAYOUT=tensor`: all four cards on every layer.** It reads up to 2,340 tokens a second and writes prose, law and code at 218 to 266. In one short chat it writes prose, law and code 6 to 27 % faster than the split, with one or two chats of 8,000 tokens about 40 %. It copies guesses and takes pictures. Where the cards reach each other [directly over PCIe](#directly-over-pcie), this way is much faster than the table says: it reads at about 6,300 to 6,400 tokens a second and writes prose, law and code at 304 to 363. So with two NVLink pairs try it first (`LAYOUT=tensor scripts/install.sh`); `scripts/status.sh` then shows `peer (no NVLink fast paths)`. If it shows `host RAM`, go back to the split unless you want pictures or faster writing in one chat.
+
+[Run it](RUNNING.md) · [What we changed and what it gained](docs/kernels.md) · [What is left to do](ROADMAP.md) · [Credits](CREDITS.md)
+
+<picture>
+  <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/img/reading-narrow-dark.svg">
+  <source media="(max-width: 600px)" srcset="docs/img/reading-narrow-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/reading-dark.svg">
+  <img alt="Tokens a second reading a new prompt, with and without NVLink, this build and 1CatRT v2.1.0 on the same cards" src="docs/img/reading-light.svg">
+</picture>
+
+## Run it
+
+You need Linux on x86-64, four Tesla V100 with 16 or 32 GB, 44 GB of free memory (31 without NVLink), 100 GB of disk, NVIDIA driver 525 to 580, the CUDA 12.8 toolkit, CMake, Ninja, g++ and Rust. NVLink is not needed: the scripts look at the links and choose how the model is laid out.
+
+```bash
+git clone https://github.com/ProprietaryLegal/V100-4x16GB-Qwen4-35B-A3B-NVFP4.git qwen4-v100
+cd qwen4-v100
+scripts/install.sh
+```
+
+It checks the cards, builds the engine, fetches the model (47 GB) and packs it for four cards, starts the server and asks it questions with known answers. Then:
+
+```bash
+curl http://127.0.0.1:18049/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"Why is the sky blue? One sentence."}]}'
+```
+
+The server takes about 42 GB of the computer's memory, without NVLink about 28. Of that, 20.5 are for the model's word table. [RUNNING.md](RUNNING.md) has the single steps, the settings and what to do when something fails.
+
+## What we changed
+
+- **Without NVLink, the layers are split over the cards.** Each card holds 8 to 11 of the 40 layers and hands its rows to the next, so a step crosses the slow link a few times instead of in every layer. The pieces of a long prompt follow each other through the four cards.
+- **The other way without NVLink puts all four cards on every layer** (`LAYOUT=tensor`). There they exchange a prompt's sums in quarters with their copy engines, and the processor adds the short sums of a writing step.
+- **Where an answer quotes the chat, the next words are copied from there as guesses**, when all four cards work on every layer. The model checks them like any other guess.
+- **Tables that every card kept whole are shared or computed when needed.** That is where the room for chats comes from.
+
+Ordinary text with NVLink gets nothing from this: 1CatRT mostly takes three guesses a round there, and our shorter kernels serve seven. [docs/kernels.md](docs/kernels.md) has every change with its gain, and the ones that did not work.
+
+## Measurements
+
+December 27, 2026, four V100-SXM2-32GB at a power limit of 185 W, memory raised to 1,053 MHz (the cards ship at 877), the other model servers on the machine stopped. Other processor work ran at times. Every figure, and every length of a text, is the mean of two runs, or one where a table says so; all of them are in [docs/results](docs/results), and 1CatRT v2.1.0 got the same questions on the same cards. Our engine starts 34 commits after v2.1.0; what 1Cat gained in those 34 commits is in our figures too. "Without NVLink" means the same board with its NVLink switched off in the engine (`ONECAT_DISABLE_NVLINK=1`); everything then goes through the computer's memory, and all four cards share one PCIe link on this board. 1CatRT v2.1.0 can only put all cards on every layer for this model, so the same figures of it stand beside both of our ways. The prompts are source files of Python's standard library; none was read twice. `scripts/bench.sh` repeats it with texts of these lengths.
+
+### Reading a new prompt
+
+|  | Prompt, tokens | Tokens a second | First word after | 1CatRT v2.1.0 | Gain |
+|---|---:|---:|---:|---:|---:|
+| Without NVLink, layers split | 10,725 | **5,953** | 1.76 s | 1,240 | +380 % |
+|  | 43,960 | **8,786** | 4.95 s | 1,237 | +610 % |
+|  | 149,194 | **9,746** | 15.3 s | 1,229 | +693 % |
+| Without NVLink, `LAYOUT=tensor` | 10,725 | **2,343** | 4.58 s | 1,240 | +89 % |
+|  | 43,960 | **2,342** | 18.8 s | 1,237 | +89 % |
+|  | 149,194 | **2,341** | 63.7 s | 1,229 | +90 % |
+| With NVLink | 7,070 | **16,570** | 0.43 s | 16,920 | -2 % |
+|  | 30,460 | **16,608** | 1.83 s | 16,916 | -2 % |
+|  | 115,395 | **16,660** | 6.93 s | 16,404 | +2 % |
+
+### Writing in one chat
+
+<picture>
+  <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/img/writing-narrow-dark.svg">
+  <source media="(max-width: 600px)" srcset="docs/img/writing-narrow-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/writing-dark.svg">
+  <img alt="Tokens a second writing prose, law, code and reasoning in one chat, with and without NVLink, this build and 1CatRT v2.1.0 on the same cards" src="docs/img/writing-light.svg">
+</picture>
+
+Answers of 400 tokens at temperature 0. The speed depends on how many guesses the text lets the model keep. A round is up to seven guesses and their check; with all four cards on every layer the server changes their number with the load. It takes 11.8 ms with the layers split, 10.3 with `LAYOUT=tensor` and 5.2 with NVLink; 1CatRT v2.1.0 takes 13.8 without NVLink and 5.3 with NVLink.
+
+<details><summary>The figures, also at temperature 1</summary>
+
+|  | Text | Prompt, tokens | Temperature 0 | 1CatRT | Temperature 1 | 1CatRT |
+|---|---|---:|---:|---:|---:|---:|
+| Without NVLink, layers split | Prose | 1,024 | **186** | 172 | **170** | 148 |
+|  | Law | 992 | **219** | 187 | **193** | 159 |
+|  | Code | 984 | **251** | 199 | **179** | 161 |
+|  | Reasoning | 1,002 | **484** | 324 | **393** | 310 |
+| Without NVLink, `LAYOUT=tensor` | Prose | 1,024 | **218** | 172 | **215** | 148 |
+|  | Law | 992 | **251** | 187 | **231** | 159 |
+|  | Code | 984 | **266** | 199 | **221** | 161 |
+|  | Reasoning | 1,002 | **468** | 324 | **417** | 310 |
+| With NVLink | Prose | 1,030 | **428** | 429 | **378** | 380 |
+|  | Law | 973 | **472** | 470 | **392** | 408 |
+|  | Code | 1,022 | **541** | 538 | **464** | 456 |
+|  | Reasoning | 1,028 | **1,014** | 917 | **1,004** | 876 |
+|  | Prose | 55,964 | **408** | 389 | **358** | 355 |
+|  | Law | 60,570 | **435** | 456 | **391** | 414 |
+|  | Code | 55,465 | **479** | 475 | **415** | 404 |
+|  | Reasoning | 75,786 | **1,002** | 846 | **833** | 810 |
+
+</details>
+
+### Repeating a passage of the chat
+
+<picture>
+  <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/img/quoting-narrow-dark.svg">
+  <source media="(max-width: 600px)" srcset="docs/img/quoting-narrow-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/quoting-dark.svg">
+  <img alt="Tokens a second repeating a passage of the chat, by how far back it lies, before and after" src="docs/img/quoting-light.svg">
+</picture>
+
+<details><summary>The figures</summary>
+
+|  | Tokens back | Tokens a second | 1CatRT v2.1.0 | Kept a round | 1CatRT |
+|---|---:|---:|---:|---:|---:|
+| Without NVLink, layers split | 1,200 | **647** | 481 | 7.9 | 7.9 |
+|  | 55,000 | **222** | 222 | 3.7 | 3.3 |
+| Without NVLink, `LAYOUT=tensor` | 1,200 | **738** | 481 | 7.9 | 7.9 |
+|  | 55,000 | **618** | 222 | 7.3 | 3.3 |
+| With NVLink | 1,500 | **1,581** | 1,355 | 7.9 | 7.9 |
+|  | 80,000 | **1,288** | 594 | 7.3 | 3.3 |
+|  | 153,000 | **1,300** | 627 | 7.4 | 3.6 |
+|  | 225,000 (one run) | **1,178** | 580 | 7.3 | 3.4 |
+
+</details>
+
+### Several chats, and the next turn
+
+Chats of 8,000 tokens each, one of every kind of text in turn.
+
+|  | Chats at once | Tokens a second together | Slowest chat | 1CatRT together | Gain |
+|---|---:|---:|---:|---:|---:|
+| Without NVLink, layers split | 1 | **142** | 142 | 146 | -3 % |
+|  | 2 | **233** | 109 | 241 | -3 % |
+|  | 4 | **600** | 106 | 379 | +58 % |
+| Without NVLink, `LAYOUT=tensor` | 1 | **202** | 202 | 146 | +38 % |
+|  | 2 | **323** | 156 | 241 | +34 % |
+|  | 4 | **421** | 86 | 379 | +11 % |
+| With NVLink | 1 | **425** | 425 | 377 | +13 % |
+|  | 2 | **666** | 312 | 682 | -2 % |
+|  | 4 | **1,099** | 232 | 1,108 | -1 % |
+
+|  | New tokens | In a chat of | First word after | 1CatRT v2.1.0 |
+|---|---:|---:|---:|---:|
+| Without NVLink, layers split | 869 | 54,958 | **0.34 s** | 0.78 s |
+| Without NVLink, `LAYOUT=tensor` | 869 | 54,958 | **0.45 s** | 0.78 s |
+| With NVLink | 892 | 55,492 | **0.15 s** | 0.10 s |
+
+### Directly over PCIe
+
+Where the cards can reach each other's memory over PCIe, `LAYOUT=tensor` does not go through the computer's memory. We measured that on two pairs of cards on two boards, NVLink inside each pair, each card held to 16,144 MiB; every figure is the mean of two runs. The cards were mixed: power limit 185 W on one part and 200 W on the other, memory clock 1,053 and 877 MHz. 1CatRT v2.1.0 did not run on them.
+
+It read 7,028 tokens at 6,407 tokens a second and 29,366 tokens at 6,332. The first word of a turn with 1,331 new tokens in a chat of 59,101 came after 0.25 s. A passage from 1,100 tokens back was repeated at 1,138 tokens a second, and one chat of 8,000 tokens wrote 257.
+
+| Writing in one chat | Prompt, tokens | Temperature 0 | Temperature 1 |
+|---|---:|---:|---:|
+| Prose | 1,078 | **304** | **277** |
+| Law | 1,091 | **317** | **334** |
+| Code | 1,033 | **363** | **287** |
+| Reasoning | 1,052 | **732** | **706** |
+
+Reading was measured up to 29,400 tokens only. Several chats at once and the test with long growing chats did not run there. The split read long prompts faster than that: 8,786 tokens a second at 43,960 tokens, on the board of the other measurements.
+
+### Memory and long chats
+
+With NVLink, 3 minutes of growing chats side by side: 219 requests with prompts of up to 240,079 tokens, none failed, all 41 names from the start of a chat were still known, and no card ever held more than 14,191 of the 16,144 MiB. Without NVLink, layers split, 6 minutes: 168 requests, none failed, all 32 names known. Without NVLink, `LAYOUT=tensor`, 3 minutes: 32 requests, none failed, all 7 names known.
+
+## Limits
+
+- Not run on real 16 GB cards, and not on cards without NVLink. One machine, one night.
+- With the layers split, which is what the scripts choose without NVLink: text only, and at most four chats at once. [The setting for pictures and the other limits](RUNNING.md#without-nvlink).
+- On a machine where every card has a PCIe link of its own, both ways without NVLink should be faster than here. We could not measure that. Directly over PCIe we measured only one arrangement: two pairs of cards on two boards, NVLink inside each pair.
+- Cards at the stock memory clock of 877 MHz will be somewhat slower. We did not measure by how much.
+- Attention history is 8-bit, experts are RadixArk's NVFP4. We round nothing further than 1CatRT does.
+- We did not test the model's answers for quality.
+- There is no login and no TLS. It listens on this machine only, unless you pass `--host`.
+
+## License
+
+1CatRT is under the [MIT + NO CLAUDE License](LICENSE) (MITNC-1.0), and so is this whole repository. Read Section 2 before you pass it on. The model and the drafter are under the Apache License 2.0 and are not part of this repository. See [NOTICE](NOTICE) and [CREDITS](CREDITS.md).

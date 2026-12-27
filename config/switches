@@ -1,0 +1,17 @@
+# Our changes, as the measured server runs them. scripts/start.sh reads this file; what you set in the shell wins. 0 or a missing line gives 1Cat's own path.
+# What each one does, where it lies and what it gained: docs/kernels.md.
+# Memory
+ONECAT_Q4_STEP_ROPE=1      position rows are computed for each step instead of kept for the whole context
+# Writing
+ONECAT_Q4_SPLIT_TOPK=1     above temperature 0: the 20 likeliest words are found in pieces
+ONECAT_Q4_DCP_TILES=1      attention of a round in short chats, one program for each query
+ONECAT_Q4_JOIN_STEP=1      three position tables and one slot map of a round in one launch
+ONECAT_Q4_SLIM_HC=1        one small program for both stream mixers of a layer
+ONECAT_Q4_SLIM_W13=1       a smaller program for the first half of the experts
+ONECAT_Q4_COPY_DRAFTS=1    guesses copied from the chat itself where an answer quotes it
+# Only without NVLink; with NVLink they do nothing or switch themselves off with a line in the log
+ONECAT_Q4_COPY_SCATTER=1   each card fetches only the quarter of a prompt's sums that it adds
+ONECAT_Q4_HC_M8=1          the stream mixers of a round read the packed kernels' way, from the matrices in place
+ONECAT_Q4_HC_TILES=1       the same mixers load their matrices in tiles
+ONECAT_Q4_HOST_SUM=1       the processor adds the short sums of a round; keep two processors free
+ONECAT_Q4_HOST_SUM_LONG=0  the long sums of a prompt stay with the cards; without this line they would follow HOST_SUM

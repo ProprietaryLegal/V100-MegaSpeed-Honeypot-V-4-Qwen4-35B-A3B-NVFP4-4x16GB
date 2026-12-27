@@ -1,0 +1,712 @@
+{
+ "about": {
+  "model": "qwen4",
+  "begun": "2026-12-27T13:31:27Z",
+  "quiet": false,
+  "passes": 2,
+  "answer": 400,
+  "turn_context": 61000,
+  "chat_context": 8000,
+  "words": "1CatRT v2.1.0 as published, four V100-SXM2-32GB held to 16,144 MiB a card, NVLink off, power limit 185.00 W, memory at 1053 MHz, the other model servers stopped"
+ },
+ "figures": [
+  {
+   "name": "read 8000",
+   "pass": 1,
+   "utc": "2026-12-27T13:32:16Z",
+   "values": {
+    "tokens": 7317,
+    "first_s": 5.888562784995884,
+    "read_per_s": 1242.578243140039
+   },
+   "cards": {
+    "watts": 85,
+    "mhz": 1530,
+    "hottest_c": 39.0,
+    "fullest_mib": 14610.0
+   },
+   "load": 5.2,
+   "tells_cached": true
+  },
+  {
+   "name": "read 32000",
+   "pass": 1,
+   "utc": "2026-12-27T13:32:41Z",
+   "values": {
+    "tokens": 31282,
+    "first_s": 25.2169551840052,
+    "read_per_s": 1240.5145574372032
+   },
+   "cards": {
+    "watts": 86,
+    "mhz": 1530,
+    "hottest_c": 39.0,
+    "fullest_mib": 14610.0
+   },
+   "load": 5.0,
+   "tells_cached": true
+  },
+  {
+   "name": "read 120000",
+   "pass": 1,
+   "utc": "2026-12-27T13:34:19Z",
+   "values": {
+    "tokens": 121595,
+    "first_s": 98.04511395300506,
+    "read_per_s": 1240.1943870276173
+   },
+   "cards": {
+    "watts": 87,
+    "mhz": 1530,
+    "hottest_c": 39.0,
+    "fullest_mib": 14612.0
+   },
+   "load": 6.6,
+   "tells_cached": true
+  },
+  {
+   "name": "turn 900",
+   "pass": 1,
+   "utc": "2026-12-27T13:35:03Z",
+   "values": {
+    "tokens": 844,
+    "chat_tokens": 53366,
+    "first_s": 0.766295559995342
+   },
+   "cards": {
+    "watts": 88,
+    "mhz": 1530,
+    "hottest_c": 39.0,
+    "fullest_mib": 14612.0
+   },
+   "load": 6.7,
+   "tells_cached": true
+  },
+  {
+   "name": "write prose 1000 0",
+   "pass": 1,
+   "utc": "2026-12-27T13:35:06Z",
+   "values": {
+    "prompt_tokens": 1035,
+    "tokens": 400,
+    "write_per_s": 157.31269369525484,
+    "finish": "length",
+    "answer": "733eac46a7ee",
+    "ms_a_round": 12.31237707769236,
+    "kept_a_round": 1.941747572815534
+   },
+   "cards": {
+    "watts": 101,
+    "mhz": 1530,
+    "hottest_c": 39.0,
+    "fullest_mib": 14612.0
+   },
+   "load": 6.7,
+   "tells_cached": true
+  },
+  {
+   "name": "write prose 1000 1",
+   "pass": 1,
+   "utc": "2026-12-27T13:35:10Z",
+   "values": {
+    "prompt_tokens": 916,
+    "tokens": 400,
+    "write_per_s": 141.73061892918045,
+    "finish": "length",
+    "answer": "eb1867a2d601",
+    "ms_a_round": 12.030768072636576,
+    "kept_a_round": 1.7094017094017093
+   },
+   "cards": {
+    "watts": 102,
+    "mhz": 1530,
+    "hottest_c": 40.0,
+    "fullest_mib": 14612.0
+   },
+   "load": 6.6,
+   "tells_cached": true
+  },
+  {
+   "name": "write law 1000 0",
+   "pass": 1,
+   "utc": "2026-12-27T13:35:13Z",
+   "values": {
+    "prompt_tokens": 852,
+    "tokens": 400,
+    "write_per_s": 201.20523610309098,
+    "finish": "length",
+    "answer": "3619f494c0bf",
+    "ms_a_round": 13.398985027231754,
+    "kept_a_round": 2.7027027027027026
+   },
+   "cards": {
+    "watts": 99,
+    "mhz": 1530,
+    "hottest_c": 40.0,
+    "fullest_mib": 14612.0
+   },
+   "load": 6.4,
+   "tells_cached": true
+  },
+  {
+   "name": "write law 1000 1",
+   "pass": 1,
+   "utc": "2026-12-27T13:35:16Z",
+   "values": {
+    "prompt_tokens": 927,
+    "tokens": 400,
+    "write_per_s": 160.47620037401956,
+    "finish": "length",
+    "answer": "29c67688a759",
+    "ms_a_round": 12.308663341659352,
+    "kept_a_round": 1.9801980198019802
+   },
+   "cards": {
+    "watts": 106,
+    "mhz": 1530,
+    "hottest_c": 40.0,
+    "fullest_mib": 14612.0
+   },
+   "load": 6.4,
+   "tells_cached": true
+  },
+  {
+   "name": "write code 1000 0",
+   "pass": 1,
+   "utc": "2026-12-27T13:35:19Z",
+   "values": {
+    "prompt_tokens": 976,
+    "tokens": 400,
+    "write_per_s": 182.01007326646362,
+    "finish": "length",
+    "answer": "9515a0452e16",
+    "ms_a_round": 12.971516923163328,
+    "kept_a_round": 2.366863905325444
+   },
+   "cards": {
+    "watts": 102,
+    "mhz": 1530,
+    "hottest_c": 40.0,
+    "fullest_mib": 14612.0
+   },
+   "load": 6.2,
+   "tells_cached": true
+  },
+  {
+   "name": "write code 1000 1",
+   "pass": 1,
+   "utc": "2026-12-27T13:35:22Z",
+   "values": {
+    "prompt_tokens": 937,
+    "tokens": 400,
+    "write_per_s": 167.7823225349007,
+    "finish": "length",
+    "answer": "c21e07b276ee",
+    "ms_a_round": 12.717012181830777,
+    "kept_a_round": 2.1390374331550803
+   },
+   "cards": {
+    "watts": 101,
+    "mhz": 1530,
+    "hottest_c": 40.0,
+    "fullest_mib": 14612.0
+   },
+   "load": 5.8,
+   "tells_cached": true
+  },
+  {
+   "name": "write reasoning 1000 0",
+   "pass": 1,
+   "utc": "2026-12-27T13:35:24Z",
+   "values": {
+    "prompt_tokens": 977,
+    "tokens": 400,
+    "write_per_s": 338.3016764061072,
+    "finish": "length",
+    "answer": "77ab51e554da",
+    "ms_a_round": 16.156447945283855,
+    "kept_a_round": 5.47945205479452
+   },
+   "cards": {
+    "watts": 98,
+    "mhz": 1530,
+    "hottest_c": 40.0,
+    "fullest_mib": 14612.0
+   },
+   "load": 5.8,
+   "tells_cached": true
+  },
+  {
+   "name": "write reasoning 1000 1",
+   "pass": 1,
+   "utc": "2026-12-27T13:35:27Z",
+   "values": {
+    "prompt_tokens": 992,
+    "tokens": 400,
+    "write_per_s": 280.6267095490234,
+    "finish": "length",
+    "answer": "60d9da8d9205",
+    "ms_a_round": 15.624369439607548,
+    "kept_a_round": 4.395604395604396
+   },
+   "cards": {
+    "watts": 96,
+    "mhz": 1530,
+    "hottest_c": 40.0,
+    "fullest_mib": 14612.0
+   },
+   "load": 5.8,
+   "tells_cached": true
+  },
+  {
+   "name": "quote 1000",
+   "pass": 1,
+   "utc": "2026-12-27T13:35:28Z",
+   "values": {
+    "prompt_tokens": 1154,
+    "tokens": 212,
+    "write_per_s": 482.7769472713414,
+    "finish": "stop",
+    "answer": "93571705b8dd",
+    "ms_a_round": 16.187216185412748,
+    "kept_a_round": 7.851851851851852
+   },
+   "cards": {
+    "watts": 95,
+    "mhz": 1530,
+    "hottest_c": 40.0,
+    "fullest_mib": 14612.0
+   },
+   "load": 5.8,
+   "tells_cached": true
+  },
+  {
+   "name": "quote 60000",
+   "pass": 1,
+   "utc": "2026-12-27T13:36:12Z",
+   "values": {
+    "prompt_tokens": 53398,
+    "tokens": 212,
+    "write_per_s": 227.32828729834887,
+    "finish": "stop",
+    "answer": "93571705b8dd",
+    "ms_a_round": 15.215952376850316,
+    "kept_a_round": 3.4754098360655736
+   },
+   "cards": {
+    "watts": 88,
+    "mhz": 1530,
+    "hottest_c": 39.0,
+    "fullest_mib": 14614.0
+   },
+   "load": 5.4,
+   "tells_cached": true
+  },
+  {
+   "name": "together 1",
+   "pass": 1,
+   "utc": "2026-12-27T13:36:21Z",
+   "values": {
+    "write_per_s": 144.62815448136314,
+    "slowest_per_s": 144.62815448136314,
+    "fastest_per_s": 144.62815448136314,
+    "first_s": 0.023776511021424085
+   },
+   "cards": {
+    "watts": 90,
+    "mhz": 1530,
+    "hottest_c": 39.0,
+    "fullest_mib": 14614.0
+   },
+   "load": 5.5,
+   "tells_cached": true
+  },
+  {
+   "name": "together 2",
+   "pass": 1,
+   "utc": "2026-12-27T13:36:37Z",
+   "values": {
+    "write_per_s": 227.50818035739528,
+    "slowest_per_s": 109.38707054045807,
+    "fastest_per_s": 118.1211098169372,
+    "first_s": 0.057820827991236
+   },
+   "cards": {
+    "watts": 91,
+    "mhz": 1530,
+    "hottest_c": 39.0,
+    "fullest_mib": 14614.0
+   },
+   "load": 7.1,
+   "tells_cached": true
+  },
+  {
+   "name": "together 4",
+   "pass": 1,
+   "utc": "2026-12-27T13:37:06Z",
+   "values": {
+    "write_per_s": 367.9789862701131,
+    "slowest_per_s": 77.25216580263476,
+    "fastest_per_s": 125.6302877831951,
+    "first_s": 0.37416318099712953
+   },
+   "cards": {
+    "watts": 90,
+    "mhz": 1530,
+    "hottest_c": 40.0,
+    "fullest_mib": 14686.0
+   },
+   "load": 7.8,
+   "tells_cached": true
+  },
+  {
+   "name": "together 4",
+   "pass": 2,
+   "utc": "2026-12-27T13:37:33Z",
+   "values": {
+    "write_per_s": 389.68018084515705,
+    "slowest_per_s": 79.81338561411667,
+    "fastest_per_s": 140.41782837410227,
+    "first_s": 0.19049090199405327
+   },
+   "cards": {
+    "watts": 89,
+    "mhz": 1530,
+    "hottest_c": 40.0,
+    "fullest_mib": 14718.0
+   },
+   "load": 7.4,
+   "tells_cached": true
+  },
+  {
+   "name": "together 2",
+   "pass": 2,
+   "utc": "2026-12-27T13:37:49Z",
+   "values": {
+    "write_per_s": 254.74211418045252,
+    "slowest_per_s": 120.53595764328449,
+    "fastest_per_s": 134.20615653716803,
+    "first_s": 0.06620550499064848
+   },
+   "cards": {
+    "watts": 92,
+    "mhz": 1530,
+    "hottest_c": 39.0,
+    "fullest_mib": 14718.0
+   },
+   "load": 7.0,
+   "tells_cached": true
+  },
+  {
+   "name": "together 1",
+   "pass": 2,
+   "utc": "2026-12-27T13:38:00Z",
+   "values": {
+    "write_per_s": 147.86829201227712,
+    "slowest_per_s": 147.86829201227712,
+    "fastest_per_s": 147.86829201227712,
+    "first_s": 0.029502667021006346
+   },
+   "cards": {
+    "watts": 93,
+    "mhz": 1530,
+    "hottest_c": 39.0,
+    "fullest_mib": 14718.0
+   },
+   "load": 7.1,
+   "tells_cached": true
+  },
+  {
+   "name": "quote 60000",
+   "pass": 2,
+   "utc": "2026-12-27T13:38:46Z",
+   "values": {
+    "prompt_tokens": 57130,
+    "tokens": 212,
+    "write_per_s": 216.83111070263675,
+    "finish": "stop",
+    "answer": "93571705b8dd",
+    "ms_a_round": 13.90153702814132,
+    "kept_a_round": 3.0285714285714285
+   },
+   "cards": {
+    "watts": 87,
+    "mhz": 1530,
+    "hottest_c": 39.0,
+    "fullest_mib": 14720.0
+   },
+   "load": 7.2,
+   "tells_cached": true
+  },
+  {
+   "name": "quote 1000",
+   "pass": 2,
+   "utc": "2026-12-27T13:38:48Z",
+   "values": {
+    "prompt_tokens": 1178,
+    "tokens": 212,
+    "write_per_s": 479.531245168775,
+    "finish": "stop",
+    "answer": "93571705b8dd",
+    "ms_a_round": 16.296779184981627,
+    "kept_a_round": 7.851851851851852
+   },
+   "cards": {
+    "watts": 93,
+    "mhz": 1530,
+    "hottest_c": 39.0,
+    "fullest_mib": 14720.0
+   },
+   "load": 7.3,
+   "tells_cached": true
+  },
+  {
+   "name": "write reasoning 1000 1",
+   "pass": 2,
+   "utc": "2026-12-27T13:38:50Z",
+   "values": {
+    "prompt_tokens": 1054,
+    "tokens": 400,
+    "write_per_s": 339.13110857551516,
+    "finish": "length",
+    "answer": "2233d72d6557",
+    "ms_a_round": 16.57093132347603,
+    "kept_a_round": 5.633802816901408
+   },
+   "cards": {
+    "watts": 96,
+    "mhz": 1530,
+    "hottest_c": 39.0,
+    "fullest_mib": 14720.0
+   },
+   "load": 7.3,
+   "tells_cached": true
+  },
+  {
+   "name": "write reasoning 1000 0",
+   "pass": 2,
+   "utc": "2026-12-27T13:38:52Z",
+   "values": {
+    "prompt_tokens": 985,
+    "tokens": 400,
+    "write_per_s": 309.5623380283401,
+    "finish": "length",
+    "answer": "a238e27503dc",
+    "ms_a_round": 16.111456037469907,
+    "kept_a_round": 5.0
+   },
+   "cards": {
+    "watts": 96,
+    "mhz": 1530,
+    "hottest_c": 39.0,
+    "fullest_mib": 14720.0
+   },
+   "load": 7.3,
+   "tells_cached": true
+  },
+  {
+   "name": "write code 1000 1",
+   "pass": 2,
+   "utc": "2026-12-27T13:38:55Z",
+   "values": {
+    "prompt_tokens": 965,
+    "tokens": 400,
+    "write_per_s": 155.19624919305716,
+    "finish": "length",
+    "answer": "510a00be08e5",
+    "ms_a_round": 12.5411630341238,
+    "kept_a_round": 1.951219512195122
+   },
+   "cards": {
+    "watts": 101,
+    "mhz": 1530,
+    "hottest_c": 40.0,
+    "fullest_mib": 14720.0
+   },
+   "load": 7.3,
+   "tells_cached": true
+  },
+  {
+   "name": "write code 1000 0",
+   "pass": 2,
+   "utc": "2026-12-27T13:38:58Z",
+   "values": {
+    "prompt_tokens": 1057,
+    "tokens": 400,
+    "write_per_s": 215.99670644401317,
+    "finish": "length",
+    "answer": "f8d7cadd5304",
+    "ms_a_round": 13.889100669123428,
+    "kept_a_round": 3.007518796992481
+   },
+   "cards": {
+    "watts": 98,
+    "mhz": 1530,
+    "hottest_c": 40.0,
+    "fullest_mib": 14720.0
+   },
+   "load": 7.2,
+   "tells_cached": true
+  },
+  {
+   "name": "write law 1000 1",
+   "pass": 2,
+   "utc": "2026-12-27T13:39:02Z",
+   "values": {
+    "prompt_tokens": 1108,
+    "tokens": 400,
+    "write_per_s": 158.28980646290523,
+    "finish": "length",
+    "answer": "08ff92a121ea",
+    "ms_a_round": 12.356338014725742,
+    "kept_a_round": 1.9607843137254901
+   },
+   "cards": {
+    "watts": 101,
+    "mhz": 1530,
+    "hottest_c": 40.0,
+    "fullest_mib": 14720.0
+   },
+   "load": 7.2,
+   "tells_cached": true
+  },
+  {
+   "name": "write law 1000 0",
+   "pass": 2,
+   "utc": "2026-12-27T13:39:05Z",
+   "values": {
+    "prompt_tokens": 1082,
+    "tokens": 400,
+    "write_per_s": 172.4278615216532,
+    "finish": "length",
+    "answer": "d2c6b57b6f79",
+    "ms_a_round": 12.784592176977936,
+    "kept_a_round": 2.2099447513812156
+   },
+   "cards": {
+    "watts": 102,
+    "mhz": 1530,
+    "hottest_c": 40.0,
+    "fullest_mib": 14720.0
+   },
+   "load": 7.4,
+   "tells_cached": true
+  },
+  {
+   "name": "write prose 1000 1",
+   "pass": 2,
+   "utc": "2026-12-27T13:39:08Z",
+   "values": {
+    "prompt_tokens": 1055,
+    "tokens": 400,
+    "write_per_s": 153.6828793417345,
+    "finish": "length",
+    "answer": "e9d5661e607e",
+    "ms_a_round": 12.48199694712709,
+    "kept_a_round": 1.9230769230769231
+   },
+   "cards": {
+    "watts": 100,
+    "mhz": 1530,
+    "hottest_c": 40.0,
+    "fullest_mib": 14720.0
+   },
+   "load": 7.2,
+   "tells_cached": true
+  },
+  {
+   "name": "write prose 1000 0",
+   "pass": 2,
+   "utc": "2026-12-27T13:39:11Z",
+   "values": {
+    "prompt_tokens": 1090,
+    "tokens": 400,
+    "write_per_s": 185.911970870217,
+    "finish": "length",
+    "answer": "e0b2af004131",
+    "ms_a_round": 12.851359413289828,
+    "kept_a_round": 2.395209580838323
+   },
+   "cards": {
+    "watts": 100,
+    "mhz": 1530,
+    "hottest_c": 40.0,
+    "fullest_mib": 14720.0
+   },
+   "load": 7.2,
+   "tells_cached": true
+  },
+  {
+   "name": "turn 900",
+   "pass": 2,
+   "utc": "2026-12-27T13:39:58Z",
+   "values": {
+    "tokens": 894,
+    "chat_tokens": 56550,
+    "first_s": 0.7994746580370702
+   },
+   "cards": {
+    "watts": 88,
+    "mhz": 1530,
+    "hottest_c": 39.0,
+    "fullest_mib": 14720.0
+   },
+   "load": 8.1,
+   "tells_cached": true
+  },
+  {
+   "name": "read 120000",
+   "pass": 2,
+   "utc": "2026-12-27T13:42:23Z",
+   "values": {
+    "tokens": 176792,
+    "first_s": 145.15011049999157,
+    "read_per_s": 1217.9942501663495
+   },
+   "cards": {
+    "watts": 88,
+    "mhz": 1530,
+    "hottest_c": 39.0,
+    "fullest_mib": 14722.0
+   },
+   "load": 36.4,
+   "tells_cached": true
+  },
+  {
+   "name": "read 32000",
+   "pass": 2,
+   "utc": "2026-12-27T13:43:09Z",
+   "values": {
+    "tokens": 56638,
+    "first_s": 45.910555638954975,
+    "read_per_s": 1233.6596499812958
+   },
+   "cards": {
+    "watts": 87,
+    "mhz": 1530,
+    "hottest_c": 38.0,
+    "fullest_mib": 14722.0
+   },
+   "load": 22.7,
+   "tells_cached": true
+  },
+  {
+   "name": "read 8000",
+   "pass": 2,
+   "utc": "2026-12-27T13:43:20Z",
+   "values": {
+    "tokens": 14133,
+    "first_s": 11.413956750009675,
+    "read_per_s": 1238.2209175611272
+   },
+   "cards": {
+    "watts": 86,
+    "mhz": 1530,
+    "hottest_c": 39.0,
+    "fullest_mib": 14722.0
+   },
+   "load": 19.9,
+   "tells_cached": true
+  }
+ ]
+}
