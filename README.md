@@ -1,6 +1,6 @@
-# V100 Mega Speed Honeypot V-4: Qwen4-35B-A3B on four 16 GB Tesla V100s
+# V100 Megaspeed Honeypot V-4: Qwen4-35B-A3B on four 16 GB Tesla V100s
 
-![V100 Mega Speed Honeypot V-4, Qwen4 35B on four 16 GB V100s: with NVLink it reads 16,660 tokens a second, writes 480 in one chat and 1,099 in four, and begins to answer a next turn after 0.15 seconds](docs/img/banner.png)
+![V100 Megaspeed Honeypot V-4, Qwen4 35B on four 16 GB V100s: with NVLink it reads 16,660 tokens a second, writes 480 in one chat and 1,099 in four, and begins to answer a next turn after 0.15 seconds](docs/img/banner.png)
 
 Nick Mermiges, Esq., [PLI Labs](https://proprietarylegal.com/labs.html)
 
