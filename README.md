@@ -1,6 +1,10 @@
-# Qwen4-35B-A3B on four 16 GB Tesla V100s
+# V100 Mega Speed Honeypot V-4: Qwen4-35B-A3B on four 16 GB Tesla V100s
+
+![V100 Mega Speed Honeypot V-4, Qwen4 35B on four 16 GB V100s: with NVLink it reads 16,660 tokens a second, writes 480 in one chat and 1,099 in four, and begins to answer a next turn after 0.15 seconds](docs/img/banner.png)
 
 Nick Mermiges, Esq., [PLI Labs](https://proprietarylegal.com/labs.html)
+
+The number is the number of cards. Until December 28, 2026 this build was called V100-4x16GB-Qwen4-35B-A3B-NVFP4. Old links lead here.
 
 **Without NVLink it reads up to 9,750 tokens a second and writes prose, law and code at 186 to 251; 1CatRT v2.1.0 reads up to 1,240 and writes 172 to 199.** With NVLink it is as fast as 1CatRT v2.1.0 on ordinary text, not faster: it reads up to 16,700 and writes 428 to 541. What is better there: an answer that repeats something from far back in the chat comes 2.1 times as fast, and 20 % more chat fits on the cards.
 
@@ -42,7 +46,7 @@ Without NVLink there are two ways, and [you can choose](RUNNING.md#without-nvlin
 You need Linux on x86-64, four Tesla V100 with 16 or 32 GB, 44 GB of free memory (31 without NVLink), 100 GB of disk, NVIDIA driver 525 to 580, the CUDA 12.8 toolkit, CMake, Ninja, g++ and Rust. NVLink is not needed: the scripts look at the links and choose how the model is laid out.
 
 ```bash
-git clone https://github.com/ProprietaryLegal/V100-4x16GB-Qwen4-35B-A3B-NVFP4.git qwen4-v100
+git clone https://github.com/ProprietaryLegal/V100-MegaSpeed-Honeypot-V-4-Qwen4-35B-A3B-NVFP4-4x16GB.git qwen4-v100
 cd qwen4-v100
 scripts/install.sh
 ```
