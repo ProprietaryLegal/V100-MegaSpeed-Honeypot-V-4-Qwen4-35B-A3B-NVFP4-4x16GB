@@ -29,8 +29,9 @@ class Theme(NamedTuple):
 
 
 THEMES = {
-    "light": Theme("#ffffff", "#191919", "#666666", "#cfcfcb", "#257de0", "#8c8f88"),
-    "dark": Theme("#191919", "#efefef", "#9c9c9c", "#4a4a48", "#338ced", "#85888a"),
+    # PLI Labs' maize and blue, the same on a light and on a dark page
+    "light": Theme("#00274c", "#ffffff", "#b9cbe0", "#1f4b7a", "#ffcb05", "#6e93ba"),
+    "dark": Theme("#00274c", "#ffffff", "#b9cbe0", "#1f4b7a", "#ffcb05", "#6e93ba"),
 }
 
 
