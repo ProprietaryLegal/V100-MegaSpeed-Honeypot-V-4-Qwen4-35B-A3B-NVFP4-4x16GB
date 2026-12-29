@@ -1,6 +1,6 @@
 # V100 Megaspeed Honeypot V-4: Qwen4-35B-A3B on four 16 GB Tesla V100s
 
-![V100 Megaspeed Honeypot V-4, Qwen4 35B on four 16 GB V100s: with NVLink it reads 16,660 tokens a second, writes 480 in one chat and 1,099 in four, and begins to answer a next turn after 0.15 seconds](docs/img/banner.png)
+![V100 Megaspeed Honeypot V-4, Qwen4 35B on four 16 GB V100s: with NVLink it reads 16,660 tokens a second, writes 541 on code in one chat and 1,074 in four, and begins to answer a next turn after 0.15 seconds](docs/img/banner.png)
 
 Nick Mermiges, Esq., [PLI Labs](https://proprietarylegal.com/labs.html)
 
@@ -160,6 +160,15 @@ Chats of 8,000 tokens each, one of every kind of text in turn.
 | With NVLink | 1 | **425** | 425 | 377 | +13 % |
 |  | 2 | **666** | 312 | 682 | -2 % |
 |  | 4 | **1,099** | 232 | 1,108 | -1 % |
+
+When all of them write code, at temperature 0 (December 29, 2026; mean of four runs):
+
+| Tokens a second together | 1 chat | 2 chats | 4 chats |
+|---|---:|---:|---:|
+| Without NVLink, layers split | 190 | 297 | **481** |
+| With NVLink | 493 | 812 | **1,074** |
+
+In a mix the reasoning chat writes about twice as fast as code, so a mix can come to more than four chats of code.
 
 |  | New tokens | In a chat of | First word after | 1CatRT v2.1.0 |
 |---|---:|---:|---:|---:|

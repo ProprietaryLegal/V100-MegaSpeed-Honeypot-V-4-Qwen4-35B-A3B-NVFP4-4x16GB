@@ -1,5 +1,10 @@
 # Changes
 
+## December 29, 2026: several chats on code
+
+- The README has the speed of one, two and four chats that all write code. The head picture shows the speeds on code. The build is the same.
+- `tools/bench.py run --chat-kinds code` measures it.
+
 ## December 28, 2026: new name
 
 This build is now the **V100 Megaspeed Honeypot V-4**; the number is the number of cards. It was called V100-4x16GB-Qwen4-35B-A3B-NVFP4. GitHub leads old links and old clones to the new address. The code and the settings are the same.
