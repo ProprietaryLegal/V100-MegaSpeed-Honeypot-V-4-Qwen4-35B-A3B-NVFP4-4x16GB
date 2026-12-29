@@ -14,6 +14,7 @@ if [[ "${1:-}" == --cards ]]; then
     echo "== test_q4_links, four cards through the computer's memory"
     ONECAT_DISABLE_NVLINK=1 "$BUILD_DIR/cpp/test_q4_links"
 else
+    python3 -I -B tools/test_model.py
     export CUDA_VISIBLE_DEVICES='' ONECAT_BACKEND_LIB_DIR="$BUILD_DIR/cpp"
     processor=(test_hc_m8_weights test_hc_tiles test_host_sum_cpu test_q4_dcp_layout test_qsa_page_order)
     build "${processor[@]}"

@@ -1,5 +1,9 @@
 # Changes
 
+## December 29, 2026: a download that came out wrong
+
+- `scripts/model.sh` says what to do when a file does not match its checksum: delete it and run the script again. Before, it stopped at the same file every time without a word about the way out. `tools/test_model.py` tests it.
+
 ## December 29, 2026: several chats on code
 
 - The README has the speed of one, two and four chats that all write code. The head picture shows the speeds on code. The build is the same.

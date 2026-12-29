@@ -20,7 +20,8 @@ get() {  # get REPOSITORY REVISION FOLDER LIST GIGABYTES
         mv "$folder/$file.part" "$folder/$file"
     done < "$list"
     echo "Checking $repo."
-    (cd "$folder" && sha256sum --quiet -c "$ROOT/$list")
+    (cd "$folder" && sha256sum --quiet -c "$ROOT/$list") ||
+        { echo "A file in $folder is not the published one (named above). Delete that file and run scripts/model.sh again." >&2; exit 1; }
 }
 get RadixArk/Qwen4-35B-A3B-NVFP4 b5e5f103d0413640b83981af5b9cb932fd0e6d53 "$MODEL_DIR" config/model.sha256 48
 get incoai/Qwen4-35B-A3B-DFlash2 c57d1bbcaafd9d1f76926faeec721d46328d4272 "$DRAFTER_DIR" config/drafter.sha256 1
