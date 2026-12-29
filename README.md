@@ -197,7 +197,7 @@ With NVLink, 3 minutes of growing chats side by side: 219 requests with prompts 
 
 ## Limits
 
-- Not run on real 16 GB cards, and not on cards without NVLink. One machine, one night.
+- Not run on real 16 GB cards, and not on cards without NVLink. One machine, December 27 and 29, 2026.
 - With the layers split, which is what the scripts choose without NVLink: text only, and at most four chats at once. [The setting for pictures and the other limits](RUNNING.md#without-nvlink).
 - On a machine where every card has a PCIe link of its own, both ways without NVLink should be faster than here. We could not measure that. Directly over PCIe we measured only one arrangement: two pairs of cards on two boards, NVLink inside each pair.
 - Cards at the stock memory clock of 877 MHz will be somewhat slower. We did not measure by how much.
