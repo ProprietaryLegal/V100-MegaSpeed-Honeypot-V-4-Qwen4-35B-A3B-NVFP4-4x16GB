@@ -197,17 +197,17 @@ With NVLink, 3 minutes of growing chats side by side: 219 requests with prompts 
 
 ### On real 16 GB cards
 
-[tomaptx](https://github.com/tomaptx) ran this build on four V100-SXM2-16GB with NVLink on December 30, 2026, and [sent the figures](https://github.com/ProprietaryLegal/V100-MegaSpeed-Honeypot-V-4-Qwen4-35B-A3B-NVFP4-4x16GB/issues/1); they are not ours. It took 14,178 MiB on each card, our checks and card tests passed, and nothing ran out of memory in six runs of `scripts/bench.sh`. The memory clock was the stock one, 877 MHz. The build was installed by hand, with the steps of our scripts, because that machine has no network.
+[tomaptx](https://github.com/tomaptx) ran this build on four V100-SXM2-16GB with NVLink on December 30, 2026, and [sent the figures](https://github.com/ProprietaryLegal/V100-MegaSpeed-Honeypot-V-4-Qwen4-35B-A3B-NVFP4-4x16GB/issues/1). It took 14,178 MiB on each card, our checks and card tests passed, and nothing ran out of memory in six runs of `scripts/bench.sh`. The build was installed by hand, with the steps of our scripts, because that machine has no network.
 
-| Tokens a second, by the cards' power limit | 185 W | 220 W | 250 W | 300 W |
-|---|---:|---:|---:|---:|
-| Reading 115,000 new tokens | 16,080 | 17,030 | 17,830 | 18,480 |
-| Writing prose in a chat of about 1,000 tokens | 389 | 405 | 408 | 401 |
-| Writing law | 462 | 464 | 447 | 462 |
-| Writing code | 514 | 492 | 528 | 490 |
-| Four chats of different texts at once | 1,086 | 1,034 | 1,045 | 1,073 |
+| Tokens a second | Ours, 185 W, memory 1,053 MHz | tomaptx, 185 W, memory 877 MHz | 220 W, 877 MHz | 250 W, 877 MHz | 300 W, 877 MHz |
+|---|---:|---:|---:|---:|---:|
+| Reading 115,000 new tokens | 16,660 | 16,080 | 17,030 | 17,830 | 18,480 |
+| Writing prose in a chat of about 1,000 tokens | 428 | 389 | 405 | 408 | 401 |
+| Writing law | 472 | 462 | 464 | 447 | 462 |
+| Writing code | 541 | 514 | 492 | 528 | 490 |
+| Four chats of different texts at once | 1,099 | 1,086 | 1,034 | 1,045 | 1,073 |
 
-At 185 and 300 W these are the means of two runs, else one run. More power helps the reading, not the writing.
+Ours are the 32 GB cards held to 16,144 MiB, from the tables above. tomaptx's columns for 185 and 300 W are the means of two runs, the others one run. More power helps the reading, not the writing.
 
 ## Limits
 
