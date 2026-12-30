@@ -21,6 +21,18 @@
 | `scripts/check.sh` | Asks a sum, a tool call, the colours of a picture (not with the layers split) and a name hidden in front of a long text. |
 | `scripts/status.sh`, `scripts/stop.sh` | Is it running, with how much memory, by which way between the cards; end it. |
 
+## A machine without a network
+
+Get everything on a machine that has one, in a clone of this repository:
+
+```bash
+(cd engine && cargo fetch --locked --manifest-path crates/Cargo.toml)   # Rust 1.95.0 and the libraries, into ~/.rustup and ~/.cargo
+hf download RadixArk/Qwen4-35B-A3B-NVFP4 --revision b5e5f103d0413640b83981af5b9cb932fd0e6d53 --local-dir model
+hf download incoai/Qwen4-35B-A3B-DFlash2 --revision c57d1bbcaafd9d1f76926faeec721d46328d4272 --local-dir drafter
+```
+
+Carry over the clone, `~/.rustup` and `~/.cargo`, and put `model` and `drafter` into `~/.local/share/v100-qwen4/`. With the toolkit and the programs above on that machine, `scripts/install.sh` fetches nothing: it finds the files there and checks each one.
+
 ## Settings
 
 Set them in the shell, the same for every step.
@@ -85,7 +97,7 @@ With the layers split:
 
 **The cards.** The server uses up to 90 % of each card. On 16 GB that leaves room for 1,238,320 tokens of chat with NVLink. Without it there is room for 1,321,808 with `LAYOUT=tensor` and 673,520 with the layers split. On 32 GB cards that is more room; we measured only with the 16 GB limit.
 
-**The computer.** About 42 GB with NVLink, without it 36 with `LAYOUT=tensor` and 28 with the layers split, 20.5 of it the word table, which the server locks in memory. If your shell may not lock so much, the start script says so: put `<your user> - memlock unlimited` into `/etc/security/limits.d/memlock.conf` and log in again.
+**The computer.** Up to about 42 GB with NVLink after many long chats (27 after the speed test), without it 36 with `LAYOUT=tensor` and 28 with the layers split. 20.5 of it are the word table, which the server locks in memory. `scripts/status.sh` shows what it has now. If your shell may not lock so much, the start script says so: put `<your user> - memlock unlimited` into `/etc/security/limits.d/memlock.conf` and log in again.
 
 ## Talking to it
 

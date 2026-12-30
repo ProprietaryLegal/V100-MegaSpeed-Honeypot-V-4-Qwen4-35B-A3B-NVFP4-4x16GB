@@ -8,7 +8,7 @@ The number is the number of cards. Until December 28, 2026 this build was called
 
 **Without NVLink it reads up to 9,750 tokens a second and writes prose, law and code at 186 to 251; 1CatRT v2.1.0 reads up to 1,240 and writes 172 to 199.** With NVLink it is as fast as 1CatRT v2.1.0 on ordinary text, not faster: it reads up to 16,700 and writes 428 to 541. What is better there: an answer that repeats something from far back in the chat comes 2.1 times as fast, and 20 % more chat fits on the cards.
 
-**Measured on four 32 GB V100s, each held to 16,144 MiB, which is what the driver gives on a real 16 GB card. We have not run it on real 16 GB cards.**
+**Measured on four 32 GB V100s, each held to 16,144 MiB, which is what the driver gives on a real 16 GB card. On [four real 16 GB cards](#on-real-16-gb-cards) it works too: a user ran it there and sent the figures.**
 
 This is [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) in [RadixArk's NVFP4 weights](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) with [Inco AI's DFlash 2 drafter](https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2), served by [1CatRT](https://github.com/1CatAI/1CatRT) with our changes on top. It calls tools, serves several chats at once, and takes up to 262,144 tokens in one of them. With NVLink it takes text and pictures and keeps 1,238,320 tokens of chat on the cards. Without NVLink it takes text only and keeps 673,520, unless you choose the second way below.
 
@@ -51,14 +51,14 @@ cd qwen4-v100
 scripts/install.sh
 ```
 
-It checks the cards, builds the engine, fetches the model (47 GB) and packs it for four cards, starts the server and asks it questions with known answers. Then:
+It checks the cards, builds the engine, fetches the model (47 GB; [without a network](RUNNING.md#a-machine-without-a-network)) and packs it for four cards, starts the server and asks it questions with known answers. Then:
 
 ```bash
 curl http://127.0.0.1:18049/v1/chat/completions -H 'Content-Type: application/json' \
   -d '{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"Why is the sky blue? One sentence."}]}'
 ```
 
-The server takes about 42 GB of the computer's memory, without NVLink about 28. Of that, 20.5 are for the model's word table. [RUNNING.md](RUNNING.md) has the single steps, the settings and what to do when something fails.
+The server takes up to about 42 GB of the computer's memory after many long chats (27 after the speed test), without NVLink about 28. Of that, 20.5 are for the model's word table. [RUNNING.md](RUNNING.md) has the single steps, the settings and what to do when something fails.
 
 ## What we changed
 
@@ -195,12 +195,26 @@ Reading was measured up to 29,400 tokens only. Several chats at once and the tes
 
 With NVLink, 3 minutes of growing chats side by side: 219 requests with prompts of up to 240,079 tokens, none failed, all 41 names from the start of a chat were still known, and no card ever held more than 14,191 of the 16,144 MiB. Without NVLink, layers split, 6 minutes: 168 requests, none failed, all 32 names known. Without NVLink, `LAYOUT=tensor`, 3 minutes: 32 requests, none failed, all 7 names known.
 
+### On real 16 GB cards
+
+[tomaptx](https://github.com/tomaptx) ran this build on four V100-SXM2-16GB with NVLink on December 30, 2026, and [sent the figures](https://github.com/ProprietaryLegal/V100-MegaSpeed-Honeypot-V-4-Qwen4-35B-A3B-NVFP4-4x16GB/issues/1); they are not ours. It took 14,178 MiB on each card, our checks and card tests passed, and nothing ran out of memory in six runs of `scripts/bench.sh`. The memory clock was the stock one, 877 MHz. The build was installed by hand, with the steps of our scripts, because that machine has no network.
+
+| Tokens a second, by the cards' power limit | 185 W | 220 W | 250 W | 300 W |
+|---|---:|---:|---:|---:|
+| Reading 115,000 new tokens | 16,080 | 17,030 | 17,830 | 18,480 |
+| Writing prose in a chat of about 1,000 tokens | 389 | 405 | 408 | 401 |
+| Writing law | 462 | 464 | 447 | 462 |
+| Writing code | 514 | 492 | 528 | 490 |
+| Four chats of different texts at once | 1,086 | 1,034 | 1,045 | 1,073 |
+
+At 185 and 300 W these are the means of two runs, else one run. More power helps the reading, not the writing.
+
 ## Limits
 
-- Not run on real 16 GB cards, and not on cards without NVLink. One machine, December 27 and 29, 2026.
+- We ran it on one machine with 32 GB cards, December 27 and 29, 2026, and not on cards without NVLink.
 - With the layers split, which is what the scripts choose without NVLink: text only, and at most four chats at once. [The setting for pictures and the other limits](RUNNING.md#without-nvlink).
 - On a machine where every card has a PCIe link of its own, both ways without NVLink should be faster than here. We could not measure that. Directly over PCIe we measured only one arrangement: two pairs of cards on two boards, NVLink inside each pair.
-- Cards at the stock memory clock of 877 MHz will be somewhat slower. We did not measure by how much.
+- At the stock memory clock of 877 MHz the cards are somewhat slower. tomaptx's read 1 to 4 % slower than ours at the same 185 W, and wrote prose, law and code 3 to 7 % slower on average over six runs.
 - Attention history is 8-bit, experts are RadixArk's NVFP4. We round nothing further than 1CatRT does.
 - We did not test the model's answers for quality.
 - There is no login and no TLS. It listens on this machine only, unless you pass `--host`.

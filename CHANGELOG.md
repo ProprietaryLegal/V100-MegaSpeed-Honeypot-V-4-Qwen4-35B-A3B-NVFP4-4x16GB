@@ -1,5 +1,11 @@
 # Changes
 
+## December 30, 2026: on real 16 GB cards
+
+- [tomaptx](https://github.com/ProprietaryLegal/V100-MegaSpeed-Honeypot-V-4-Qwen4-35B-A3B-NVFP4-4x16GB/issues/1) ran this build on four real 16 GB cards and sent the figures. The README has them. The build is the same.
+- RUNNING.md says how to install on a machine without a network.
+- The 42 GB of the computer's memory are the most that the server took, after many long chats. After the speed test it was 27. The pages say so now.
+
 ## December 29, 2026: a download that came out wrong
 
 - `scripts/model.sh` says what to do when a file does not match its checksum: delete it and run the script again. Before, it stopped at the same file every time without a word about the way out. `tools/test_model.py` tests it.
