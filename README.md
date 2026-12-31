@@ -6,6 +6,8 @@
 
 The number is the number of cards. Until December 28, 2026 this build was called V100-4x16GB-Qwen4-35B-A3B-NVFP4. Old links lead here.
 
+**If you started this build on our engine before version 5.0.1, please update:** stop the server, `git pull`, start it as before. Until then the server could stop when a chat went on after a pause of 30 seconds. [What happened](https://github.com/ProprietaryLegal/V100-MegaSpeed-Honeypot-Engine/releases/tag/v5.0.1).
+
 **With NVLink between all four cards it now runs on our own engine**, the [V100 Megaspeed Honeypot engine](https://github.com/ProprietaryLegal/V100-MegaSpeed-Honeypot-Engine): one program in Rust with CUDA kernels for the V100, and no Python while it serves. It reads text and pictures, calls tools, and answers over the OpenAI and Anthropic protocols. One chat can have 262,144 tokens.
 
 **Without NVLink, or for more than 300,000 tokens of chats on 16 GB cards, take [the package on 1CatRT](#the-package-on-1catrt) below.** With NVLink that package has room for 1,238,320.
