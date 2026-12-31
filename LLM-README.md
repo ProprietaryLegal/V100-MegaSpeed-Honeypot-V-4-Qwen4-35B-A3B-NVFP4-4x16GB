@@ -1,5 +1,7 @@
 # For an agent that works on this build
 
+This is about the package on 1CatRT. With NVLink the build runs on [our own engine](https://github.com/ProprietaryLegal/V100-MegaSpeed-Honeypot-Engine), whose [docs/qwen4.md](https://github.com/ProprietaryLegal/V100-MegaSpeed-Honeypot-Engine/blob/main/docs/qwen4.md) explains this model.
+
 The engine is in `engine/`, 1CatRT with our changes on top. The first commit of this repository is 1CatRT as published, so `git diff $(git rev-list --max-parents=0 HEAD) HEAD -- engine` shows all that we changed. Upstream's own rules for the code are in `engine/AGENTS.md` and `engine/docs/contributing/`.
 
 ## The model in one paragraph

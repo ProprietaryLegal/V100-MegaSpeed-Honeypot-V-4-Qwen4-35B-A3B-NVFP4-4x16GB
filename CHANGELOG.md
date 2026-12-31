@@ -1,5 +1,10 @@
 # Changes
 
+## December 31, 2026: on our own engine
+
+- With NVLink, Qwen4 now runs on the [V100 Megaspeed Honeypot engine](https://github.com/ProprietaryLegal/V100-MegaSpeed-Honeypot-Engine), version 5. The README leads there and has its speeds, with RadixArk's weights and with ours.
+- The package on 1CatRT in this repository is unchanged. It is the one for cards without NVLink and for more chat on the cards.
+
 ## December 30, 2026: on real 16 GB cards
 
 - [tomaptx](https://github.com/ProprietaryLegal/V100-MegaSpeed-Honeypot-V-4-Qwen4-35B-A3B-NVFP4-4x16GB/issues/1) ran this build on four real 16 GB cards and sent the figures. The README has them. The build is the same.

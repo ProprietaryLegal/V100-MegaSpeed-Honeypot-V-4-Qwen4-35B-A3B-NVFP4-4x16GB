@@ -1,5 +1,7 @@
 # Run Qwen4-35B-A3B on four V100s
 
+This is about the package on 1CatRT in this repository. With NVLink, [our own engine](https://github.com/ProprietaryLegal/V100-MegaSpeed-Honeypot-Engine/blob/main/docs/qwen4-run.md) is what we recommend.
+
 ## What you need
 
 - **Four Tesla V100 with 16 or 32 GB.** SXM2 or PCIe. With NVLink between all four, every card works on every layer. Without it the scripts [split the layers](#without-nvlink) over the cards. `nvidia-smi topo -m` shows `NV1` or `NV2` where there is a link.

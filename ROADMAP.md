@@ -1,5 +1,7 @@
 # What is left to do
 
+This list is about the package on 1CatRT.
+
 ## Cards
 
 - **Cards without NVLink.** We have none. If you run it on them, please open an issue with what `scripts/check.sh --hardware`, `scripts/status.sh` and `scripts/bench.sh` print, as [tomaptx did](https://github.com/ProprietaryLegal/V100-MegaSpeed-Honeypot-V-4-Qwen4-35B-A3B-NVFP4-4x16GB/issues/1) for real 16 GB cards.
