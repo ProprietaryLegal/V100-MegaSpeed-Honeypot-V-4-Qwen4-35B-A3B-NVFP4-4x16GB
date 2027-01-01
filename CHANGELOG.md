@@ -1,5 +1,11 @@
 # Changes
 
+## January 1, 2027: version 5.2 of the engine
+
+- **One V100 with 32 GB is enough:** `./run.sh 0`. [Figures](docs/details.md#on-one-card).
+- On four cards a long text that several people ask about is read once, and people who are writing go on while somebody else's long text is read. Two and four chats that go on together write 851 and 1,396 tokens a second, 746 and 1,206 in version 5.1; that is the level of the table again. [All of it](https://github.com/ProprietaryLegal/V100-MegaSpeed-Honeypot-Engine/releases/tag/v5.2).
+- The room for chats on four 16 GB cards is 296,816 tokens; it was 300,464.
+
 ## January 1, 2027: our own build
 
 - This repository holds only what runs on [our own engine](https://github.com/ProprietaryLegal/V100-MegaSpeed-Honeypot-Engine): `run.sh`, which fetches, builds and starts it, and [the details](docs/details.md). It is under the Apache License 2.0.
